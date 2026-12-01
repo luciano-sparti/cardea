@@ -7,6 +7,14 @@ set -euo pipefail
 
 REPO="Luciano-Sparti/cardea"
 BIN_NAME="cardea"
+TMP_DIR=""
+
+cleanup() {
+    if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
+        rm -rf "${TMP_DIR}"
+    fi
+}
+trap cleanup EXIT
 
 # Determine target directory (system-wide if root, user-local otherwise)
 if [ "$(id -u)" -eq 0 ]; then
@@ -87,12 +95,15 @@ install_files() {
     echo "   Man Page:    ${MAN_DIR}/cardea.1"
     echo "   Desktop:     ${APPS_DIR}/cardea.desktop"
     echo ""
-    if ! echo "$PATH" | tr ':' '\n' | grep -qx "${BIN_DIR}"; then
-        echo "⚠️  Note: ${BIN_DIR} is not in your PATH."
-        echo "   Add this to your shell profile (~/.bashrc or ~/.zshrc):"
-        echo "   export PATH=\"${BIN_DIR}:\$PATH\""
-        echo ""
-    fi
+    case ":${PATH:-}:" in
+        *":${BIN_DIR}:"*) ;;
+        *)
+            echo "⚠️  Note: ${BIN_DIR} is not in your PATH."
+            echo "   Add this to your shell profile (~/.bashrc or ~/.zshrc):"
+            echo "   export PATH=\"${BIN_DIR}:\$PATH\""
+            echo ""
+            ;;
+    esac
 }
 
 main() {
@@ -105,33 +116,37 @@ main() {
     target="$(detect_arch)"
 
     echo "==> Fetching latest release of Cardea for ${target}..."
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$tmp_dir"' EXIT
+    TMP_DIR="$(mktemp -d)"
 
+    local release_json
+    release_json="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest")"
     local tag
-    tag="$(curl -sSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name":' | head -1 | cut -d '"' -f 4 || echo "v0.1.0")"
+    tag="$(printf '%s\n' "$release_json" | grep -m1 '"tag_name":' | cut -d '"' -f 4 || true)"
     if [ -z "$tag" ]; then
-        tag="v0.1.0"
+        echo "Error: Failed to determine latest release tag for ${REPO}." >&2
+        exit 1
     fi
 
-    local tarball="cardea-${tag}-${target}.tar.gz"
+    local tarball="cardea-${target}.tar.gz"
     local url="https://github.com/${REPO}/releases/download/${tag}/${tarball}"
 
     echo "==> Downloading ${url}..."
-    if ! curl -sSL -f -o "${tmp_dir}/${tarball}" "$url"; then
-        # Fallback to generic target name if versioned tarball name varies
-        tarball="cardea-${target}.tar.gz"
+    if ! curl -fsL -o "${TMP_DIR}/${tarball}" "$url" 2>/dev/null; then
+        # Fallback to versioned tarball name (e.g. from scripts/package.sh)
+        tarball="cardea-${tag}-${target}.tar.gz"
         url="https://github.com/${REPO}/releases/download/${tag}/${tarball}"
-        curl -sSL -f -o "${tmp_dir}/${tarball}" "$url"
+        echo "==> Retrying with ${url}..."
+        curl -fsSL -o "${TMP_DIR}/${tarball}" "$url"
     fi
 
     echo "==> Extracting..."
-    tar -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"
+    tar -xzf "${TMP_DIR}/${tarball}" -C "$TMP_DIR"
 
     # Find the directory containing the cardea binary
+    local found_bins
+    found_bins="$(find "$TMP_DIR" -type f -name "cardea")"
     local extracted_dir
-    extracted_dir="$(find "$tmp_dir" -type f -name "cardea" -exec dirname {} \; | head -1)"
+    extracted_dir="$(dirname "${found_bins%%$'\n'*}")"
 
     install_files "$extracted_dir"
 }
