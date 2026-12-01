@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-11-30
+
+### Added
+- **Direct AppImage Execution**:
+  - Opening an `.AppImage` file (via `Enter`, `l`, `→`, double-click, or context menu) now executes it directly instead of delegating to `xdg-open`.
+  - Detached execution isolates stdio (`stdin`/`stdout`/`stderr` redirected to null) and process group so launched applications never corrupt the TUI or terminate when Cardea exits.
+  - Non-executable `.AppImage` files display a confirmation modal offering to add executable permissions (`+x`) and launch the application immediately.
+  - Context menu labels the primary action as `󰐊 Run AppImage` when targeting `.AppImage` files.
+
 ## [1.1.0] - 2026-09-30
 
 ### Added

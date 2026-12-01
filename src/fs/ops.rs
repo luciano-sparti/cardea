@@ -105,3 +105,94 @@ pub fn compress_entries(dest_archive: &Path, sources: &[PathBuf]) -> Result<Path
     crate::fs::archive::create_archive(dest_archive, sources)?;
     Ok(dest_archive.to_path_buf())
 }
+
+/// Returns `true` when `path` has a `.AppImage` extension (case-insensitive).
+pub fn is_appimage(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("appimage"))
+        .unwrap_or(false)
+}
+
+/// Checks whether the file has at least one executable permission bit set.
+/// Follows symlinks via `std::fs::metadata`.
+pub fn is_executable(path: &Path) -> Result<bool, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Failed to inspect {:?}: {}", path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(true)
+    }
+}
+
+/// Marks a file as executable (`+x`), mirroring existing read permissions and
+/// always enabling owner execute (`0o100`).
+pub fn make_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("Failed to inspect {:?}: {}", path, e))?;
+        let mode = meta.permissions().mode();
+        let exec_bits = (mode & 0o444) >> 2;
+        let new_mode = mode | exec_bits | 0o100;
+        let perms = std::fs::Permissions::from_mode(new_mode);
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| format!("Failed to make {:?} executable: {}", path, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Spawns an `.AppImage` directly as a detached child process with stdio
+/// redirected to null so its output cannot corrupt the terminal UI.
+pub fn launch_appimage(path: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let exec_path = if path.is_relative() {
+        PathBuf::from(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cmd = Command::new(&exec_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && parent.is_dir() {
+            cmd.current_dir(parent);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to run AppImage {:?}: {}",
+            path.file_name().unwrap_or_default(),
+            e
+        )
+    })?;
+
+    // Reap the detached process in the background to avoid zombies while Cardea runs.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    Ok(())
+}

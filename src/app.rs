@@ -200,6 +200,8 @@ pub enum DialogAction {
         dest_dir: PathBuf,
         cut: bool,
     },
+    /// Make a non-executable `.AppImage` executable (+x) and launch it
+    RunAppImage(PathBuf),
     None,
 }
 
@@ -1279,7 +1281,16 @@ impl App {
     ) -> Vec<ContextMenuItem> {
         let mut items = Vec::new();
         if has_target {
-            items.push(ContextMenuItem::enabled(" 󰈅 Open", ContextAction::Open));
+            let open_label = if target_path
+                .filter(|p| !p.is_dir())
+                .map(crate::fs::ops::is_appimage)
+                .unwrap_or(false)
+            {
+                " 󰐊 Run AppImage"
+            } else {
+                " 󰈅 Open"
+            };
+            items.push(ContextMenuItem::enabled(open_label, ContextAction::Open));
             items.push(ContextMenuItem::separator());
         }
         if has_target {
@@ -1761,14 +1772,56 @@ impl App {
         }
     }
 
-    /// Opens a path: navigate for directories, desktop-open for files.
+    /// Opens a path: navigate for directories, execute `.AppImage` files
+    /// directly (prompting to add `+x` if not yet executable), or desktop-open
+    /// other files.
     pub fn open_path(&mut self, path: PathBuf) {
         if path.is_dir() {
             self.navigate_to(path);
+        } else if crate::fs::ops::is_appimage(&path) {
+            self.open_appimage(path);
         } else if let Err(e) = open::that(&path) {
             self.set_status_error(format!("Failed to open file: {}", e));
         } else {
             self.set_status_info(format!("Opened {:?}", path.file_name().unwrap_or_default()));
+        }
+    }
+
+    /// Runs an `.AppImage` immediately if executable, or prompts the user to
+    /// add executable permission (`+x`) and run it otherwise.
+    fn open_appimage(&mut self, path: PathBuf) {
+        match crate::fs::ops::is_executable(&path) {
+            Ok(true) => self.run_appimage(&path),
+            Ok(false) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("AppImage")
+                    .to_string();
+                self.dialog = Some(Dialog::confirm(
+                    " 󰐊 Run AppImage ",
+                    vec![
+                        format!("{:?} is not marked as executable.", name),
+                        String::new(),
+                        "Make it executable (+x) and run it now?".to_string(),
+                    ],
+                    "Make Executable & Run",
+                    false,
+                    DialogAction::RunAppImage(path),
+                ));
+            }
+            Err(e) => self.set_status_error(e),
+        }
+    }
+
+    /// Spawns an executable `.AppImage` detached from the terminal UI.
+    fn run_appimage(&mut self, path: &Path) {
+        match crate::fs::ops::launch_appimage(path) {
+            Ok(()) => self.set_status_info(format!(
+                "Running {:?}",
+                path.file_name().unwrap_or_default()
+            )),
+            Err(e) => self.set_status_error(e),
         }
     }
 
@@ -1831,16 +1884,7 @@ impl App {
 
     pub fn open_selected(&mut self) {
         if let Some(entry) = self.selected_entry().cloned() {
-            if entry.is_dir {
-                self.navigate_to(entry.path);
-            } else {
-                // Open file with default desktop opener
-                if let Err(e) = open::that(&entry.path) {
-                    self.set_status_error(format!("Failed to open file: {}", e));
-                } else {
-                    self.set_status_info(format!("Opened {:?}", entry.name));
-                }
-            }
+            self.open_path(entry.path);
         }
     }
 
@@ -2239,6 +2283,14 @@ impl App {
                 dest_dir,
                 cut,
             } => self.prepare_transfer(sources, dest_dir, cut),
+            DialogAction::RunAppImage(path) => {
+                if let Err(e) = crate::fs::ops::make_executable(&path) {
+                    self.set_status_error(e);
+                } else {
+                    self.run_appimage(&path);
+                    self.refresh();
+                }
+            }
             DialogAction::None => {}
         }
     }

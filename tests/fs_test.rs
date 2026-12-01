@@ -159,3 +159,48 @@ fn test_git_status_detection() {
     let status = status.unwrap();
     assert!(!status.branch.is_empty());
 }
+
+#[test]
+fn test_appimage_detection_and_permissions() {
+    use std::path::Path;
+
+    assert!(cardea::fs::ops::is_appimage(Path::new("Obsidian.AppImage")));
+    assert!(cardea::fs::ops::is_appimage(Path::new(
+        "/tmp/tool.appimage"
+    )));
+    assert!(cardea::fs::ops::is_appimage(Path::new("DEMO.APPIMAGE")));
+    assert!(!cardea::fs::ops::is_appimage(Path::new("archive.tar.gz")));
+    assert!(!cardea::fs::ops::is_appimage(Path::new("AppImage")));
+    assert!(!cardea::fs::ops::is_appimage(Path::new("README.md")));
+
+    let dir = tempdir().unwrap();
+    let appimage = dir.path().join("Demo.AppImage");
+    let marker = dir.path().join("ran.txt");
+    std::fs::write(
+        &appimage,
+        format!("#!/bin/sh\necho ok > {:?}\n", marker.display()),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!cardea::fs::ops::is_executable(&appimage).unwrap());
+
+        cardea::fs::ops::make_executable(&appimage).unwrap();
+        assert!(cardea::fs::ops::is_executable(&appimage).unwrap());
+        let mode = std::fs::metadata(&appimage).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        cardea::fs::ops::launch_appimage(&appimage).unwrap();
+        // Wait briefly for the detached shell script to create the marker file
+        for _ in 0..50 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "AppImage executable should have run");
+    }
+}

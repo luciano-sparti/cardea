@@ -2238,3 +2238,99 @@ async fn test_copy_file_path_context_action() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_appimage_open_confirmation_and_auto_run() {
+    use cardea::app::{ContextAction, DialogAction};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let base = std::env::temp_dir().join(format!("cardea_appimage_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let marker_non_exec = base.join("ran_after_chmod.txt");
+    let non_exec_app = base.join("Alpha.AppImage");
+    std::fs::write(
+        &non_exec_app,
+        format!("#!/bin/sh\necho ran > {:?}\n", marker_non_exec.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&non_exec_app, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let marker_exec = base.join("ran_direct.txt");
+    let exec_app = base.join("Beta.AppImage");
+    std::fs::write(
+        &exec_app,
+        format!("#!/bin/sh\necho ran > {:?}\n", marker_exec.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exec_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(base.clone()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 2).await;
+
+    // 1. Context menu labels the Open action as "Run AppImage"
+    app.open_context_menu_for_path(non_exec_app.clone(), 10, 10);
+    let menu = app.context_menu.as_ref().expect("context menu is open");
+    assert!(
+        menu.items.iter().any(|item| {
+            item.label.contains("Run AppImage") && item.action == Some(ContextAction::Open)
+        }),
+        "context menu should show 'Run AppImage' for .AppImage files"
+    );
+    app.close_context_menu();
+
+    // 2. Opening a non-executable AppImage shows confirmation dialog and does not run yet
+    app.open_path(non_exec_app.clone());
+    let dialog = app
+        .dialog
+        .as_ref()
+        .expect("non-executable AppImage should open a confirmation dialog");
+    assert!(matches!(dialog.action, DialogAction::RunAppImage(ref p) if p == &non_exec_app));
+    assert!(!cardea::fs::ops::is_executable(&non_exec_app).unwrap());
+
+    // 3. Cancelling leaves it non-executable and unexecuted
+    app.cancel_dialog();
+    assert!(app.dialog.is_none());
+    assert!(!cardea::fs::ops::is_executable(&non_exec_app).unwrap());
+    assert!(!marker_non_exec.exists());
+
+    // 4. Confirming makes it executable and launches it
+    app.open_path(non_exec_app.clone());
+    app.confirm_dialog();
+    assert!(app.dialog.is_none());
+    assert!(cardea::fs::ops::is_executable(&non_exec_app).unwrap());
+    for _ in 0..50 {
+        if marker_non_exec.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        marker_non_exec.exists(),
+        "confirming dialog should chmod +x and run AppImage"
+    );
+
+    // 5. Opening an already-executable AppImage runs directly without a dialog
+    app.open_path(exec_app.clone());
+    assert!(
+        app.dialog.is_none(),
+        "already-executable AppImage should not show confirmation dialog"
+    );
+    for _ in 0..50 {
+        if marker_exec.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        marker_exec.exists(),
+        "executable AppImage should launch immediately"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
