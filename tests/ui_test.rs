@@ -452,7 +452,7 @@ async fn test_archive_preview_listing() {
         enc.finish().unwrap();
     }
     // .7z
-    sevenz_rust::compress_to_path(&payload, base.join("seven.7z")).expect("7z written");
+    sevenz_rust2::compress_to_path(&payload, base.join("seven.7z")).expect("7z written");
 
     let (tx, mut rx) = unbounded_channel::<AppEvent>();
     let mut config = Config::default();
