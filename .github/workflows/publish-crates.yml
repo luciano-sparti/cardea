@@ -1,30 +1,23 @@
 name: publish-crates
 
-# Publish cardea to crates.io. Triggered MANUALLY (Actions → Publish to
-# crates.io → Run workflow) after the GitHub release is confirmed.
-#
-# Requires the CARGO_REGISTRY_TOKEN secret:
-#   Settings → Secrets and variables → Actions → New repository secret
-#   Name:  CARGO_REGISTRY_TOKEN
-#   Value: your crates.io API token (from https://crates.io/settings/tokens)
-#
-# The job fails fast if the token is missing, so an accidental run without
-# the secret does no harm.
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   publish:
     name: publish cardea
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Fail if CARGO_REGISTRY_TOKEN is not set
         run: |
@@ -36,6 +29,6 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Publish to crates.io
-        run: cargo publish --token "${CARGO_REGISTRY_TOKEN}"
+        run: cargo publish --locked --token "${CARGO_REGISTRY_TOKEN}"
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
