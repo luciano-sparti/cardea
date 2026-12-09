@@ -102,7 +102,10 @@ fn list_zip(path: &Path) -> Result<Vec<Row>, String> {
     // by_index_raw reads only the central directory: no decompression
     for i in 0..archive.len() {
         match archive.by_index_raw(i) {
-            Ok(entry) => rows.push((entry.name().to_string(), entry.size())),
+            Ok(entry) => {
+                let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+                rows.push((name, entry.size()));
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -140,7 +143,7 @@ fn list_tar(path: &Path, kind: Kind) -> Result<Vec<Row>, String> {
 }
 
 fn list_7z(path: &Path) -> Result<Vec<Row>, String> {
-    let reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+    let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
         .map_err(|e| format!("invalid 7z: {}", e))?;
     // Header metadata only: no entry data is decoded
     Ok(reader
