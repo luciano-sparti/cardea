@@ -1,0 +1,46 @@
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono marked unmaintained (no security vulnerability); migration to jiff/time tracked separately." },
+    { id = "RUSTSEC-2026-0245", reason = "cardea only lists .7z metadata via SevenZReader::open and delegates extraction to external 7z CLI; never invokes decompress_impl. Tracked for sevenz-rust2 migration." },
+    { id = "RUSTSEC-2026-0246", reason = "sevenz-rust unmaintained; tracked for migration to sevenz-rust2." },
+    { id = "RUSTSEC-2026-0367", reason = "cardea never calls ZipArchive::extract (extraction uses external unzip CLI); tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0368", reason = "cardea never calls ZipArchive::extract; tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0369", reason = "cardea never calls ZipArchive::extract or ZipStreamReader; tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0429", reason = "cardea never calls ZipArchive::extract; tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0545", reason = "zip AES feature is disabled (default-features = false, features = ['deflate']); tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0546", reason = "cardea never calls ZipArchive::extract; tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0547", reason = "Legacy Shrink/Reduce/Implode decoders are not enabled (only deflate); tracked for zip v9 upgrade." },
+    { id = "RUSTSEC-2026-0548", reason = "cardea never uses ZipStreamReader; tracked for zip v9 upgrade." },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

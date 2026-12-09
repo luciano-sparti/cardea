@@ -13,6 +13,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/cardea.svg?logo=rust)](https://crates.io/crates/cardea)
 [![CI](https://github.com/Luciano-Sparti/cardea/actions/workflows/ci.yml/badge.svg)](https://github.com/Luciano-Sparti/cardea/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/luciano-sparti/cardea/badge)](https://scorecard.dev/viewer/?uri=github.com/luciano-sparti/cardea)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-F16061?logo=ko-fi&logoColor=white)](https://ko-fi.com/lucianosp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust: 1.88+](https://img.shields.io/badge/Rust-1.88%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
@@ -334,6 +335,30 @@ cardea/
 ## 🤝 Contributing
 
 Contributions, issues, and feature ideas are warmly welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing guidelines, and architecture overview.
+
+---
+
+## 🔗 Supply Chain & Release Verification
+
+Every tagged release (`v*`) is built in hardened GitHub Actions runners with SHA-pinned actions, least-privilege tokens, `cargo-deny` / Gitleaks gates, and ships with verifiable supply-chain artifacts:
+
+- **SLSA Build Provenance & SPDX SBOM Attestations** (GitHub Artifact Attestations)
+- **Keyless Sigstore Cosign Bundles** (`.sigstore.json`) for release archives and `SHA256SUMS`
+- **Continuous OpenSSF Scorecard** monitoring
+
+```bash
+# Verify GitHub SLSA provenance & SBOM attestation
+gh attestation verify cardea-x86_64-unknown-linux-gnu.tar.gz --owner luciano-sparti
+
+# Verify keyless Sigstore Cosign bundle
+cosign verify-blob \
+  --bundle cardea-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github.com/luciano-sparti/cardea/.github/workflows/ci.yml@refs/tags/v" \
+  cardea-x86_64-unknown-linux-gnu.tar.gz
+```
+
+To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ---
 
