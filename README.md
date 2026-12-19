@@ -153,7 +153,7 @@ cardea --help
 | `F7` / `Shift+F7` | Toggle file preview panel / Cycle dock position (Side ⇄ Bottom) |
 | `v` | Quick look (open and focus preview; `j`/`k`/`PgUp`/`PgDn`/`g`/`G` or wheel to scroll) |
 | `b` / `F9` | Toggle sidebar tree visibility |
-| `Ctrl+B` | Pin / unpin selected folder in Quick Access (persisted to `config.toml`) |
+| `Ctrl+B` | Pin / unpin selected folder in Quick Access (persisted to `config.toml`; use `m`, right-click, or `Alt+↑`/`Alt+↓` / `Shift+K`/`Shift+J` in the sidebar to reorder or remove) |
 | `Alt+S` | Calculate recursive directory size asynchronously (symlink & hardlink safe) |
 | `Ctrl+H` / `.` | Toggle hidden / dotfiles |
 | `s` / `r` (or `Shift+S`) | Cycle sort column / Reverse sort direction |
@@ -223,10 +223,18 @@ key = "x"
 command = "tar"
 args = ["xf", "{file}"]
 
-# Custom Quick Access bookmarks (managed automatically via Ctrl+B)
+# Shorthand custom Quick Access paths (appended to Quick Access; supports ~)
+# [sidebar]
+# quick_access = [
+#   "~/Projects/cardea",
+#   "~/Documents/notes",
+#   "/etc/nixos",
+# ]
+
+# Or full custom Quick Access bookmarks with custom labels (managed automatically via Ctrl+B)
 # [[bookmarks]]
 # name = "Projects"
-# path = "/home/user/Projects"
+# path = "~/Projects"
 
 # Optional key remappings (from -> to)
 # [[remap]]

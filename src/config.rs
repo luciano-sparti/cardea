@@ -324,11 +324,49 @@ impl Default for LayoutConfig {
     }
 }
 
+/// Expands a leading `~` or `~/` in a configured path using `$HOME`.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Sidebar configuration (`[sidebar]` section).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// Shorthand list of custom Quick Access directory paths
+    /// (supports leading `~`, e.g. `["~/Projects/cardea", "/etc/nixos"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_access: Vec<String>,
+}
+
+impl SidebarConfig {
+    pub fn is_empty(&self) -> bool {
+        self.quick_access.is_empty()
+    }
+}
+
 /// A user-pinned Quick Access bookmark persisted in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkConfig {
     pub name: String,
     pub path: PathBuf,
+}
+
+impl BookmarkConfig {
+    /// Returns `path` with any leading `~` expanded to `$HOME`.
+    pub fn resolved_path(&self) -> PathBuf {
+        expand_tilde(&self.path)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -341,6 +379,9 @@ pub struct Config {
     pub general: GeneralConfig,
     #[serde(default)]
     pub layout: LayoutConfig,
+    /// Sidebar Quick Access customization (`[sidebar]` table)
+    #[serde(default, skip_serializing_if = "SidebarConfig::is_empty")]
+    pub sidebar: SidebarConfig,
     /// User-defined launcher actions ([[actions]] tables)
     #[serde(default)]
     pub actions: Vec<UserAction>,
@@ -439,6 +480,7 @@ impl Config {
             version: Some(CONFIG_VERSION),
             general: self.general.clone(),
             layout: self.layout.clone(),
+            sidebar: self.sidebar.clone(),
             actions: self.actions.clone(),
             custom_theme: self.custom_theme.clone(),
             remap: self.remap.clone(),

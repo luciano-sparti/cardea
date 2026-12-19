@@ -277,6 +277,8 @@ pub enum ContextAction {
     Compress,
     GitDiff,
     ToggleBookmark,
+    MoveBookmarkUp,
+    MoveBookmarkDown,
     CalculateDirSize,
     /// Runs the user action at the given index in `App::user_actions`
     UserAction(usize),
@@ -688,19 +690,43 @@ impl App {
 
         let icon_style = crate::icons::IconStyle::resolve_config(&config.general.icon_style);
 
-        let bookmarks = if !config.bookmarks.is_empty() {
+        let mut bookmarks = if !config.bookmarks.is_empty() {
             config
                 .bookmarks
                 .iter()
-                .map(|b| Bookmark {
-                    name: b.name.clone(),
-                    path: b.path.clone(),
-                    icon: crate::icons::bookmark_icon(&b.name, icon_style),
+                .map(|b| {
+                    let resolved = b.resolved_path();
+                    let path = resolved.canonicalize().unwrap_or(resolved);
+                    Bookmark {
+                        name: b.name.clone(),
+                        path,
+                        icon: crate::icons::bookmark_icon(&b.name, icon_style),
+                    }
                 })
                 .collect()
         } else {
             Self::default_bookmarks(icon_style)
         };
+
+        // Append any shorthand `[sidebar].quick_access` paths (expanding `~` and deduplicating)
+        for raw in &config.sidebar.quick_access {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = crate::config::expand_tilde(Path::new(trimmed));
+            let path = expanded.canonicalize().unwrap_or(expanded);
+            if bookmarks.iter().any(|b| b.path == path) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Root".to_string());
+            let icon = crate::icons::bookmark_icon(&name, icon_style);
+            bookmarks.push(Bookmark { name, path, icon });
+        }
 
         let mut tree_nodes = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
@@ -889,14 +915,62 @@ impl App {
         bookmarks
     }
 
+    fn bookmark_index_of(&self, path: &Path) -> Option<usize> {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.bookmarks
+            .iter()
+            .position(|b| b.path == canonical || b.path == path)
+    }
+
+    /// Reorders a pinned Quick Access bookmark up (`delta = -1`) or down
+    /// (`delta = 1`) and persists the new order to `config.toml`.
+    pub fn move_bookmark(&mut self, target: Option<PathBuf>, delta: i32) {
+        let path = target.or_else(|| {
+            if self.focus == Focus::Sidebar {
+                self.selected_tree_path()
+            } else {
+                self.selected_entry().map(|e| e.path.clone())
+            }
+        });
+        let Some(path) = path else {
+            return;
+        };
+        let Some(idx) = self.bookmark_index_of(&path) else {
+            return;
+        };
+        let len = self.bookmarks.len();
+        if len < 2 {
+            return;
+        }
+        let new_idx = (idx as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        if new_idx == idx {
+            return;
+        }
+        let name = self.bookmarks[idx].name.clone();
+        self.bookmarks.swap(idx, new_idx);
+        if idx + 1 < self.sidebar_rendered_paths.len()
+            && new_idx + 1 < self.sidebar_rendered_paths.len()
+        {
+            self.sidebar_rendered_paths.swap(idx + 1, new_idx + 1);
+        }
+        if self.focus == Focus::Sidebar {
+            // Row 0 is the " QUICK ACCESS" header; bookmarks occupy 1..=len
+            self.sidebar_selected_index = new_idx + 1;
+        }
+        self.persist_bookmarks();
+        let dir_label = if delta < 0 { "up" } else { "down" };
+        self.set_status_info(format!("Moved bookmark {} {}", name, dir_label));
+    }
+
     /// Pins or unpins a directory in Quick Access and persists the updated
     /// bookmark list to `config.toml` (when `config_path` is set).
     pub fn toggle_bookmark(&mut self, target: Option<PathBuf>) {
         let dir = target
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() || self.bookmark_index_of(p).is_some())
             .or_else(|| {
                 if self.focus == Focus::Sidebar {
-                    self.selected_tree_path().filter(|p| p.is_dir())
+                    self.selected_tree_path()
+                        .filter(|p| p.is_dir() || self.bookmark_index_of(p).is_some())
                 } else {
                     None
                 }
@@ -910,8 +984,14 @@ impl App {
 
         let canonical = dir.canonicalize().unwrap_or(dir);
 
-        if let Some(pos) = self.bookmarks.iter().position(|b| b.path == canonical) {
+        if let Some(pos) = self.bookmark_index_of(&canonical) {
             let removed = self.bookmarks.remove(pos);
+            if pos + 1 < self.sidebar_rendered_paths.len() {
+                self.sidebar_rendered_paths.remove(pos + 1);
+            }
+            if self.focus == Focus::Sidebar && self.sidebar_selected_index > self.bookmarks.len() {
+                self.sidebar_selected_index = self.bookmarks.len().max(1);
+            }
             self.persist_bookmarks();
             self.set_status_info(format!("Removed bookmark: {}", removed.name));
         } else {
@@ -943,6 +1023,9 @@ impl App {
         } else {
             Config::default()
         };
+        // Persist the authoritative ordered list in `[[bookmarks]]` and clear
+        // shorthand `sidebar.quick_access` so removals/reorders stay exact.
+        cfg.sidebar.quick_access.clear();
         cfg.bookmarks = self
             .bookmarks
             .iter()
@@ -1460,7 +1543,7 @@ impl App {
         has_target: bool,
         user_actions: &[UserAction],
         target_path: Option<&Path>,
-        is_bookmarked: bool,
+        bookmark_pos: Option<(usize, usize)>,
     ) -> Vec<ContextMenuItem> {
         let mut items = Vec::new();
         if has_target {
@@ -1527,19 +1610,36 @@ impl App {
                 " 󰊢 Git Diff",
                 ContextAction::GitDiff,
             ));
-            if target_path.is_some_and(|p| p.is_dir()) {
-                items.push(ContextMenuItem::enabled(
-                    if is_bookmarked {
-                        " 󰐃 Remove Bookmark"
-                    } else {
-                        " 󰐃 Pin to Quick Access"
-                    },
-                    ContextAction::ToggleBookmark,
-                ));
-                items.push(ContextMenuItem::enabled(
-                    " 󰋊 Calculate Size",
-                    ContextAction::CalculateDirSize,
-                ));
+            if target_path.is_some_and(|p| p.is_dir()) || bookmark_pos.is_some() {
+                if let Some((idx, total)) = bookmark_pos {
+                    items.push(ContextMenuItem::enabled(
+                        " 󰐃 Remove Bookmark",
+                        ContextAction::ToggleBookmark,
+                    ));
+                    if idx > 0 {
+                        items.push(ContextMenuItem::enabled(
+                            " 󰁝 Move Bookmark Up",
+                            ContextAction::MoveBookmarkUp,
+                        ));
+                    }
+                    if idx + 1 < total {
+                        items.push(ContextMenuItem::enabled(
+                            " 󰁅 Move Bookmark Down",
+                            ContextAction::MoveBookmarkDown,
+                        ));
+                    }
+                } else {
+                    items.push(ContextMenuItem::enabled(
+                        " 󰐃 Pin to Quick Access",
+                        ContextAction::ToggleBookmark,
+                    ));
+                }
+                if target_path.is_some_and(|p| p.is_dir()) {
+                    items.push(ContextMenuItem::enabled(
+                        " 󰋊 Calculate Size",
+                        ContextAction::CalculateDirSize,
+                    ));
+                }
             }
             items.push(ContextMenuItem::separator());
             items.push(ContextMenuItem::enabled(
@@ -1717,23 +1817,23 @@ impl App {
         }
         let has_target = self.selected_entry().is_some();
         let target_path = self.selected_entry().map(|e| e.path.clone());
-        let is_bookmarked = target_path.as_ref().is_some_and(|p| {
-            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
-            self.bookmarks.iter().any(|b| b.path == canon)
-        });
+        let bookmark_pos = target_path
+            .as_deref()
+            .and_then(|p| self.bookmark_index_of(p))
+            .map(|idx| (idx, self.bookmarks.len()));
         let user_actions = self.user_actions.clone();
         self.context_menu = Some(ContextMenu {
             anchor_x: x,
             anchor_y: y,
             selected: 0,
             scroll_offset: 0,
-            max_visible: 17 + user_actions.len(),
+            max_visible: 19 + user_actions.len(),
             screen_rect: Rect::default(),
             items: Self::build_context_items(
                 has_target,
                 &user_actions,
                 target_path.as_deref(),
-                is_bookmarked,
+                bookmark_pos,
             ),
             target: None,
         });
@@ -1746,10 +1846,11 @@ impl App {
         if self.context_menu.is_some() {
             return;
         }
-        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let is_bookmarked = self.bookmarks.iter().any(|b| b.path == canon);
+        let bookmark_pos = self
+            .bookmark_index_of(&path)
+            .map(|idx| (idx, self.bookmarks.len()));
         let user_actions = self.user_actions.clone();
-        let mut items = Self::build_context_items(true, &user_actions, Some(&path), is_bookmarked);
+        let mut items = Self::build_context_items(true, &user_actions, Some(&path), bookmark_pos);
         if path.is_dir() {
             for item in &mut items {
                 if item.action == Some(ContextAction::Paste) {
@@ -1762,7 +1863,7 @@ impl App {
             anchor_y: y,
             selected: 0,
             scroll_offset: 0,
-            max_visible: 17 + user_actions.len(),
+            max_visible: 19 + user_actions.len(),
             screen_rect: Rect::default(),
             items,
             target: Some(path),
@@ -1937,6 +2038,8 @@ impl App {
             ContextAction::Compress => self.request_compress(target),
             ContextAction::GitDiff => self.request_git_diff(target),
             ContextAction::ToggleBookmark => self.toggle_bookmark(target),
+            ContextAction::MoveBookmarkUp => self.move_bookmark(target, -1),
+            ContextAction::MoveBookmarkDown => self.move_bookmark(target, 1),
             ContextAction::CalculateDirSize => self.request_calculate_dir_size(target),
             ContextAction::UserAction(idx) => self.run_user_action_for(idx, target),
         }
@@ -3704,6 +3807,26 @@ impl App {
             // Toggle bookmark pin for selected sidebar directory
             (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
                 self.toggle_bookmark(None);
+            }
+            // Reorder pinned Quick Access bookmarks directly from the sidebar
+            (KeyModifiers::ALT, KeyCode::Up) | (KeyModifiers::SHIFT, KeyCode::Char('K')) => {
+                self.move_bookmark(None, -1);
+            }
+            (KeyModifiers::ALT, KeyCode::Down) | (KeyModifiers::SHIFT, KeyCode::Char('J')) => {
+                self.move_bookmark(None, 1);
+            }
+            // Context menu for the focused sidebar bookmark or directory
+            (KeyModifiers::NONE, KeyCode::Char('m'))
+            | (KeyModifiers::NONE, KeyCode::Menu)
+            | (KeyModifiers::SHIFT, KeyCode::F(10)) => {
+                if let Some(path) = self.selected_tree_path() {
+                    let rel = self
+                        .sidebar_selected_index
+                        .saturating_sub(self.sidebar_scroll_offset);
+                    let x = self.sidebar_rect.x + self.sidebar_rect.width / 2;
+                    let y = self.sidebar_rect.y + 1 + rel as u16;
+                    self.open_context_menu_for_path(path, x, y);
+                }
             }
             (KeyModifiers::NONE, KeyCode::Tab) => {
                 self.advance_focus(false);
