@@ -926,6 +926,9 @@ async fn pump_events(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceive
             } => app.on_ops_finished(cardea::app::OpsOutcome::from_event(
                 job_id, label, succeeded, skipped, errors, dest, cancelled,
             )),
+            AppEvent::GitStatusLoaded { dir, status } => app.on_git_status_loaded(dir, status),
+            AppEvent::GitDiffLoaded { path, diff } => app.on_git_diff_loaded(path, diff),
+            AppEvent::DirSizeCalculated { path, bytes } => app.on_dir_size_calculated(path, bytes),
             _ => {}
         }
     }
@@ -2333,4 +2336,364 @@ async fn test_appimage_open_confirmation_and_auto_run() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn test_preview_scrolling_keyboard_and_mouse() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let long_file = tmp.path().join("long.txt");
+    let content: String = (1..=80)
+        .map(|i| format!("line number {:02}\n", i))
+        .collect();
+    std::fs::write(&long_file, content).unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let mut config = Config::default();
+    config.layout.show_preview = true;
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 1).await;
+
+    app.maybe_request_preview();
+    for _ in 0..200 {
+        pump_events(&mut app, &mut rx).await;
+        if app.preview_loaded_path.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let theme = Theme::catppuccin_mocha();
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    assert_eq!(app.preview_total_lines, 80);
+    assert!(app.preview_visible_lines > 0);
+    assert_eq!(app.preview_scroll, 0);
+
+    // Focus preview and scroll down with `j`, PageDown, `G`, `g`, and mouse wheel
+    app.focus = Focus::Preview;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.preview_scroll, 1);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert!(app.preview_scroll > 5);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+    let bottom = app.preview_scroll;
+    assert_eq!(
+        bottom,
+        app.preview_total_lines
+            .saturating_sub(app.preview_visible_lines.max(1))
+    );
+
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        buf_text.contains("line number 80"),
+        "scrolled to end of file"
+    );
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.preview_scroll, 0);
+
+    // Mouse wheel scroll inside preview panel
+    let px = app.preview_rect.x + 2;
+    let py = app.preview_rect.y + 2;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: px,
+        row: py,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.preview_scroll, 3);
+}
+
+#[tokio::test]
+async fn test_async_git_status_and_colored_diff_preview() {
+    use cardea::app::ContextAction;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.email", "test@cardea.local"])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.name", "Cardea Test"])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let code_file = repo.join("hello.rs");
+    std::fs::write(&code_file, "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "hello.rs"])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "initial"])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // Modify tracked file so both git status and git diff are non-empty
+    std::fs::write(&code_file, "fn main() {\n    println!(\"new\");\n}\n").unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(repo.to_path_buf()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 1).await;
+
+    // Wait for async GitStatusLoaded event
+    for _ in 0..200 {
+        pump_events(&mut app, &mut rx).await;
+        if app.tab().git_status.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        app.tab().git_status.is_some(),
+        "async git status should populate tab.git_status"
+    );
+
+    // Trigger GitDiff via context action
+    app.open_context_menu();
+    app.execute_context_action(ContextAction::GitDiff);
+    for _ in 0..200 {
+        pump_events(&mut app, &mut rx).await;
+        if app.preview_is_diff {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(app.preview_is_diff, "async git diff loaded");
+    assert!(app.show_preview);
+    assert!(
+        app.preview_styled.is_none(),
+        "diff mode clears stale syntect preview"
+    );
+
+    // Calling maybe_request_preview() must NOT overwrite the loaded diff
+    app.maybe_request_preview();
+    assert!(app.preview_is_diff, "diff survives maybe_request_preview");
+
+    let theme = Theme::catppuccin_mocha();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("Git Diff"), "diff title rendered");
+    assert!(
+        buf_text.contains("-    println!(\"old\")"),
+        "removed line rendered"
+    );
+    assert!(
+        buf_text.contains("+    println!(\"new\")"),
+        "added line rendered"
+    );
+}
+
+#[tokio::test]
+async fn test_persistent_custom_bookmarks_pin_unpin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pinned_dir = tmp.path().join("workspace_pin");
+    std::fs::create_dir_all(&pinned_dir).unwrap();
+    let cfg_path = tmp.path().join("cardea_config.toml");
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    app.config_path = Some(cfg_path.clone());
+    wait_for_scan(&mut app, &mut rx, 1).await;
+
+    // Select workspace_pin directory and press Ctrl+B to pin
+    let idx = app
+        .tab()
+        .filtered_indices
+        .iter()
+        .position(|&i| app.tab().entries[i].name == "workspace_pin")
+        .unwrap();
+    app.tab_mut().table_selected_index = idx;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+
+    let canon_pin = pinned_dir.canonicalize().unwrap();
+    assert!(
+        app.bookmarks.iter().any(|b| b.path == canon_pin),
+        "bookmark added in memory"
+    );
+
+    // Reload from disk and verify persistence
+    let reloaded_cfg = Config::load_from(&cfg_path);
+    assert!(
+        reloaded_cfg.bookmarks.iter().any(|b| b.path == canon_pin),
+        "bookmark persisted to config.toml"
+    );
+
+    // New App initialized with reloaded config restores custom bookmarks
+    let (tx2, _rx2) = unbounded_channel::<AppEvent>();
+    let app2 = App::new(Some(tmp.path().to_path_buf()), &reloaded_cfg, tx2);
+    assert!(app2.bookmarks.iter().any(|b| b.path == canon_pin));
+
+    // Press Ctrl+B again to unpin and persist removal
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert!(!app.bookmarks.iter().any(|b| b.path == canon_pin));
+    let reloaded_after = Config::load_from(&cfg_path);
+    assert!(!reloaded_after.bookmarks.iter().any(|b| b.path == canon_pin));
+}
+
+#[tokio::test]
+async fn test_batch_rename_ctrl_r_and_live_modal_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("doc_01.txt"), "1").unwrap();
+    std::fs::write(tmp.path().join("doc_02.txt"), "2").unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 2).await;
+
+    // Ctrl+R opens Batch Regex Rename dialog for visible entries
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.dialog.is_some(), "Ctrl+R opens batch rename modal");
+
+    // Type regex/replacement into the prompt
+    for ch in r"^doc_(\d+)/note_$1".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    let theme = Theme::catppuccin_mocha();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        buf_text.contains("doc_01.txt") && buf_text.contains("note_01.txt"),
+        "live batch rename preview rendered before → after"
+    );
+
+    // Confirm executes the rename
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(tmp.path().join("note_01.txt").exists());
+    assert!(tmp.path().join("note_02.txt").exists());
+}
+
+#[tokio::test]
+async fn test_async_compress_alt_c_via_ops_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("alpha.txt"), "hello world").unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 1).await;
+
+    // Alt+C opens Compress dialog with default alpha.txt.tar.gz
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+    assert!(app.dialog.is_some(), "Alt+C opens compress prompt");
+
+    // Confirm submits a non-blocking background job
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.active_ops.len(), 1, "compression runs via OpsWorker");
+    assert_eq!(app.active_ops[0].label, "Compressing");
+
+    for _ in 0..200 {
+        pump_events(&mut app, &mut rx).await;
+        if app.active_ops.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(app.active_ops.is_empty(), "compression job completed");
+    assert!(
+        tmp.path().join("alpha.txt.tar.gz").exists(),
+        "archive created on disk"
+    );
+}
+
+#[tokio::test]
+async fn test_async_dir_size_cut_styling_and_root_title() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("assets");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("payload.bin"), vec![1u8; 2048]).unwrap();
+    std::fs::write(tmp.path().join("cut_me.txt"), "data").unwrap();
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let config = Config::default();
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    wait_for_scan(&mut app, &mut rx, 2).await;
+
+    // Select `assets` dir (dirs_first puts it at index 0) and trigger Alt+S
+    app.tab_mut().table_selected_index = 0;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+    for _ in 0..200 {
+        pump_events(&mut app, &mut rx).await;
+        if app.dir_sizes.contains_key(&folder) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(app.dir_sizes.get(&folder), Some(&2048));
+
+    // Cut `cut_me.txt` (index 1) and render frame
+    app.tab_mut().table_selected_index = 1;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert!(app.clipboard.as_ref().is_some_and(|c| c.cut));
+
+    let theme = Theme::catppuccin_mocha();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("2.0 KB"), "calculated dir size displayed");
+
+    // Verify root `/` title is "/" (not blank) in both table and tab bar
+    app.new_tab();
+    app.navigate_to(PathBuf::from("/"));
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    let root_buf: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(root_buf.contains(" / ("), "root table title shows '/'");
 }

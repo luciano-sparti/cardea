@@ -184,3 +184,30 @@ fn test_parse_key_str() {
     );
     assert!(parse_key_str("ctrl+notakey").is_none(), "unknown key name");
 }
+
+#[test]
+fn test_bookmarks_config_roundtrip() {
+    use cardea::config::BookmarkConfig;
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+
+    let mut cfg = Config::default();
+    cfg.bookmarks.push(BookmarkConfig {
+        name: "Work".to_string(),
+        path: PathBuf::from("/tmp/work"),
+    });
+    cfg.bookmarks.push(BookmarkConfig {
+        name: "Notes".to_string(),
+        path: PathBuf::from("/tmp/notes"),
+    });
+    cfg.save_to(&cfg_path).expect("save config with bookmarks");
+
+    let loaded = Config::load_from(&cfg_path);
+    assert_eq!(loaded.bookmarks.len(), 2);
+    assert_eq!(loaded.bookmarks[0].name, "Work");
+    assert_eq!(loaded.bookmarks[0].path, PathBuf::from("/tmp/work"));
+    assert_eq!(loaded.bookmarks[1].name, "Notes");
+    assert_eq!(loaded.bookmarks[1].path, PathBuf::from("/tmp/notes"));
+}

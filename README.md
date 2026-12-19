@@ -151,8 +151,10 @@ cardea --help
 | `F3` | Toggle Dual-Pane Commander mode (`Tab` swaps pane focus) |
 | `F5` / `F6` | Cross-pane copy / move (in dual-pane mode) |
 | `F7` / `Shift+F7` | Toggle file preview panel / Cycle dock position (Side ⇄ Bottom) |
-| `v` | Quick look (open and focus preview) |
+| `v` | Quick look (open and focus preview; `j`/`k`/`PgUp`/`PgDn`/`g`/`G` or wheel to scroll) |
 | `b` / `F9` | Toggle sidebar tree visibility |
+| `Ctrl+B` | Pin / unpin selected folder in Quick Access (persisted to `config.toml`) |
+| `Alt+S` | Calculate recursive directory size asynchronously (symlink & hardlink safe) |
 | `Ctrl+H` / `.` | Toggle hidden / dotfiles |
 | `s` / `r` (or `Shift+S`) | Cycle sort column / Reverse sort direction |
 | **Selection & Operations** | |
@@ -162,7 +164,7 @@ cardea --help
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste selection (non-blocking async) |
 | `F2` | Rename selected item |
 | `Ctrl+R` | Batch Regex Rename modal (live match preview & collision checks) |
-| `Alt+C` | Compress selection into `.tar.gz` or `.zip` archive |
+| `Alt+C` | Compress selection into `.tar.gz`, `.zip`, `.tar.xz`, or `.tar` archive (non-blocking) |
 | `Ctrl+N` | Create new folder |
 | `Ctrl+Shift+N` | Create new empty file |
 | `Delete` | Move selection to System Trash (immediate) |
@@ -220,6 +222,11 @@ name = "Extract Archive"
 key = "x"
 command = "tar"
 args = ["xf", "{file}"]
+
+# Custom Quick Access bookmarks (managed automatically via Ctrl+B)
+# [[bookmarks]]
+# name = "Projects"
+# path = "/home/user/Projects"
 
 # Optional key remappings (from -> to)
 # [[remap]]
@@ -279,13 +286,13 @@ flowchart TD
 
 | Component | Library / Tool | Purpose |
 | :--- | :--- | :--- |
-| **Language** | [Rust 1.88+](https://www.rust-lang.org/) | Safety, zero-cost abstractions, memory performance |
+| **Language** | [Rust 1.93+](https://www.rust-lang.org/) | Safety, zero-cost abstractions, memory performance |
 | **TUI Rendering** | [`ratatui 0.29`](https://ratatui.rs/) & [`crossterm 0.28`](https://github.com/crossterm-rs/crossterm) | Terminal graphics, event streaming, mouse tracking |
 | **Async Engine** | [`tokio 1.43`](https://tokio.rs/) & [`futures 0.3`](https://docs.rs/futures) | Multi-threaded async background job orchestration |
 | **FS Monitoring** | [`notify 8.0`](https://github.com/notify-rs/notify) | Real-time inotify file tree change detection |
 | **Syntax Highlighting** | [`syntect 5.0`](https://github.com/trishume/syntect) | Sublime text syntax definitions with fast caching |
 | **Image Protocols** | [`ratatui-image 8.0`](https://github.com/ratatui/ratatui-image) | Kitty, Sixel, iTerm2, and halfblock terminal graphics |
-| **Archive Decoders** | `zip`, `tar`, `flate2`, `xz2`, `sevenz-rust` | In-memory archive header inspection without extraction |
+| **Archive Decoders** | `zip`, `tar`, `flate2`, `xz2`, `sevenz-rust2` | In-memory archive header inspection & native creation |
 | **Metadata & Safety** | `mime_guess`, `sha2`, `trash`, `natord`, `lscolors` | Natural sorting, hashing, MIME inspection, trash ops |
 
 ### Project Directory Structure

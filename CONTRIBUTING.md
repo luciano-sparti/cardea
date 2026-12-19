@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **Cardea**! Whether you are repor
 ### Prerequisites
 
 - **Linux** (x86_64 or aarch64)
-- **Rust 1.78+** (with `cargo`, `rustfmt`, and `clippy`)
+- **Rust 1.93+** (with `cargo`, `rustfmt`, and `clippy`)
 - A terminal emulator with truecolor & mouse support (e.g. *Kitty*, *Alacritty*, *WezTerm*, *Ghostty*, *Foot*)
 
 ```bash

@@ -253,6 +253,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AppEvent::TreeChildrenLoaded { path, children } => {
                     app.on_tree_children_loaded(path, children);
                 }
+                AppEvent::GitStatusLoaded { dir, status } => {
+                    app.on_git_status_loaded(dir, status);
+                }
+                AppEvent::GitDiffLoaded { path, diff } => {
+                    app.on_git_diff_loaded(path, diff);
+                }
+                AppEvent::DirSizeCalculated { path, bytes } => {
+                    app.on_dir_size_calculated(path, bytes);
+                }
             }
         }
     }

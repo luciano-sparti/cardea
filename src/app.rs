@@ -1,4 +1,4 @@
-use crate::config::{Config, SortColumn, SortDirection, UserAction};
+use crate::config::{BookmarkConfig, Config, SortColumn, SortDirection, UserAction};
 use crate::event::AppEvent;
 use crate::fs::ops::{create_directory, create_file, move_to_trash, rename_entry};
 use crate::fs::scanner::AsyncScanner;
@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -276,6 +276,8 @@ pub enum ContextAction {
     ExtractHere,
     Compress,
     GitDiff,
+    ToggleBookmark,
+    CalculateDirSize,
     /// Runs the user action at the given index in `App::user_actions`
     UserAction(usize),
 }
@@ -637,6 +639,18 @@ pub struct App {
     pub preview_mime: Option<String>,
     /// SHA-256 digest from the metadata inspector
     pub preview_sha256: Option<String>,
+    /// Scroll offset (in content lines) within the preview panel
+    pub preview_scroll: usize,
+    /// Total rendered content lines in the current preview (set by renderer)
+    pub preview_total_lines: usize,
+    /// Visible content viewport height in the preview panel (set by renderer)
+    pub preview_visible_lines: usize,
+    /// True when the preview panel is displaying a unified `git diff`
+    pub preview_is_diff: bool,
+    /// Cached recursive directory sizes computed via `AsyncScanner::calculate_dir_size`
+    pub dir_sizes: HashMap<PathBuf, u64>,
+    /// Target config path used when persisting bookmarks (`None` disables disk writes)
+    pub config_path: Option<PathBuf>,
     /// Modifier discovery popup: modifiers of an unbound chord + shown-at
     pub modifier_hint: Option<(KeyModifiers, Instant)>,
     /// Terminal graphics capabilities (protocol + font size), probed at
@@ -674,38 +688,19 @@ impl App {
 
         let icon_style = crate::icons::IconStyle::resolve_config(&config.general.icon_style);
 
-        let mut bookmarks = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(&home);
-            bookmarks.push(Bookmark {
-                name: "Home".to_string(),
-                path: home_path.clone(),
-                icon: crate::icons::bookmark_icon("Home", icon_style),
-            });
-            bookmarks.push(Bookmark {
-                name: "Documents".to_string(),
-                path: home_path.join("Documents"),
-                icon: crate::icons::bookmark_icon("Documents", icon_style),
-            });
-            bookmarks.push(Bookmark {
-                name: "Downloads".to_string(),
-                path: home_path.join("Downloads"),
-                icon: crate::icons::bookmark_icon("Downloads", icon_style),
-            });
-            let projects_path = home_path.join("Projects");
-            if projects_path.exists() {
-                bookmarks.push(Bookmark {
-                    name: "Projects".to_string(),
-                    path: projects_path,
-                    icon: crate::icons::bookmark_icon("Projects", icon_style),
-                });
-            }
-        }
-        bookmarks.push(Bookmark {
-            name: "Root".to_string(),
-            path: PathBuf::from("/"),
-            icon: crate::icons::bookmark_icon("Root", icon_style),
-        });
+        let bookmarks = if !config.bookmarks.is_empty() {
+            config
+                .bookmarks
+                .iter()
+                .map(|b| Bookmark {
+                    name: b.name.clone(),
+                    path: b.path.clone(),
+                    icon: crate::icons::bookmark_icon(&b.name, icon_style),
+                })
+                .collect()
+        } else {
+            Self::default_bookmarks(icon_style)
+        };
 
         let mut tree_nodes = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
@@ -811,6 +806,12 @@ impl App {
             preview_hex: None,
             preview_mime: None,
             preview_sha256: None,
+            preview_scroll: 0,
+            preview_total_lines: 0,
+            preview_visible_lines: 0,
+            preview_is_diff: false,
+            dir_sizes: HashMap::new(),
+            config_path: Config::config_path(),
             modifier_hint: None,
             image_picker: Picker::from_fontsize((8, 18)),
 
@@ -852,6 +853,186 @@ impl App {
         self.sync_active_dir_state();
     }
 
+    fn default_bookmarks(icon_style: crate::icons::IconStyle) -> Vec<Bookmark> {
+        let mut bookmarks = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = PathBuf::from(&home);
+            bookmarks.push(Bookmark {
+                name: "Home".to_string(),
+                path: home_path.clone(),
+                icon: crate::icons::bookmark_icon("Home", icon_style),
+            });
+            bookmarks.push(Bookmark {
+                name: "Documents".to_string(),
+                path: home_path.join("Documents"),
+                icon: crate::icons::bookmark_icon("Documents", icon_style),
+            });
+            bookmarks.push(Bookmark {
+                name: "Downloads".to_string(),
+                path: home_path.join("Downloads"),
+                icon: crate::icons::bookmark_icon("Downloads", icon_style),
+            });
+            let projects_path = home_path.join("Projects");
+            if projects_path.exists() {
+                bookmarks.push(Bookmark {
+                    name: "Projects".to_string(),
+                    path: projects_path,
+                    icon: crate::icons::bookmark_icon("Projects", icon_style),
+                });
+            }
+        }
+        bookmarks.push(Bookmark {
+            name: "Root".to_string(),
+            path: PathBuf::from("/"),
+            icon: crate::icons::bookmark_icon("Root", icon_style),
+        });
+        bookmarks
+    }
+
+    /// Pins or unpins a directory in Quick Access and persists the updated
+    /// bookmark list to `config.toml` (when `config_path` is set).
+    pub fn toggle_bookmark(&mut self, target: Option<PathBuf>) {
+        let dir = target
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                if self.focus == Focus::Sidebar {
+                    self.selected_tree_path().filter(|p| p.is_dir())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.selected_entry()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+            })
+            .unwrap_or_else(|| self.tab().current_dir.clone());
+
+        let canonical = dir.canonicalize().unwrap_or(dir);
+
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.path == canonical) {
+            let removed = self.bookmarks.remove(pos);
+            self.persist_bookmarks();
+            self.set_status_info(format!("Removed bookmark: {}", removed.name));
+        } else {
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Root".to_string());
+            let icon = crate::icons::bookmark_icon(&name, self.icon_style);
+            self.bookmarks.push(Bookmark {
+                name: name.clone(),
+                path: canonical,
+                icon,
+            });
+            self.persist_bookmarks();
+            self.set_status_info(format!("Pinned bookmark: {}", name));
+        }
+    }
+
+    fn persist_bookmarks(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let mut cfg = if path.exists() {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| toml::from_str::<Config>(&s).ok())
+                .unwrap_or_default()
+        } else {
+            Config::default()
+        };
+        cfg.bookmarks = self
+            .bookmarks
+            .iter()
+            .map(|b| BookmarkConfig {
+                name: b.name.clone(),
+                path: b.path.clone(),
+            })
+            .collect();
+        if let Err(e) = cfg.save_to(&path) {
+            self.set_status_error(format!("Failed to save bookmarks: {}", e));
+        }
+    }
+
+    /// Requests recursive size calculation for a directory off the UI thread.
+    pub fn request_calculate_dir_size(&mut self, target: Option<PathBuf>) {
+        let dir = target
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                self.selected_entry()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+            })
+            .unwrap_or_else(|| self.tab().current_dir.clone());
+        let label = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| dir.to_string_lossy().to_string());
+        self.set_status_info(format!("Calculating size for {}…", label));
+        self.scanner.calculate_dir_size(dir);
+    }
+
+    pub fn on_dir_size_calculated(&mut self, path: PathBuf, bytes: u64) {
+        self.dir_sizes.insert(path.clone(), bytes);
+        for tab in &mut self.tabs {
+            for entry in &mut tab.entries {
+                if entry.path == path {
+                    entry.size = bytes;
+                }
+            }
+        }
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        self.set_status_info(format!("{}: {}", label, crate::fs::format_size(bytes)));
+    }
+
+    pub fn on_git_status_loaded(
+        &mut self,
+        dir: PathBuf,
+        status: Option<crate::fs::git::GitRepoStatus>,
+    ) {
+        for tab in &mut self.tabs {
+            if tab.current_dir == dir {
+                tab.git_status = status.clone();
+            }
+        }
+    }
+
+    /// Dispatches an async `git diff` lookup for the target or selected entry.
+    pub fn request_git_diff(&mut self, target: Option<PathBuf>) {
+        let target_path = target.or_else(|| self.selected_entry().map(|e| e.path.clone()));
+        if let Some(path) = target_path {
+            self.set_status_info(format!(
+                "Loading git diff for {:?}…",
+                path.file_name().unwrap_or_default()
+            ));
+            self.scanner.load_git_diff(path);
+        }
+    }
+
+    pub fn on_git_diff_loaded(&mut self, path: PathBuf, diff: Option<String>) {
+        if let Some(diff) = diff {
+            self.clear_preview();
+            self.preview_loaded_path = Some(path.clone());
+            self.preview_text = Some(Some(diff));
+            self.preview_is_diff = true;
+            self.show_preview = true;
+            self.focus = Focus::Preview;
+            self.set_status_info(format!(
+                "Diff for {:?} loaded in preview",
+                path.file_name().unwrap_or_default()
+            ));
+        } else {
+            self.set_status_info("No git modifications found for this file".to_string());
+        }
+    }
+
     /// Re-syncs global UI state to the active tab's directory: path bar,
     /// transient overlays, disk metrics, filesystem watcher, and a fresh
     /// scan. Used on navigation and on every tab switch.
@@ -863,7 +1044,8 @@ impl App {
         self.context_menu = None;
         self.breadcrumb_selected = 0;
         self.disk_free = crate::fs::disk_free_bytes(&dir);
-        self.tab_mut().git_status = crate::fs::git::query_git_status(&dir);
+        self.tab_mut().git_status = None;
+        self.scanner.load_git_status(dir.clone());
 
         // Start filesystem watcher on new directory
         self.watcher.watch(&dir, self.event_tx.clone());
@@ -1014,7 +1196,7 @@ impl App {
     /// visible until the first chunk of the fresh scan arrives (no flicker).
     pub fn refresh(&mut self) {
         let dir = self.tab().current_dir.clone();
-        self.tab_mut().git_status = crate::fs::git::query_git_status(&dir);
+        self.scanner.load_git_status(dir.clone());
         self.active_scan_id = self.scanner.scan_directory(dir);
     }
 
@@ -1278,6 +1460,7 @@ impl App {
         has_target: bool,
         user_actions: &[UserAction],
         target_path: Option<&Path>,
+        is_bookmarked: bool,
     ) -> Vec<ContextMenuItem> {
         let mut items = Vec::new();
         if has_target {
@@ -1344,6 +1527,20 @@ impl App {
                 " 󰊢 Git Diff",
                 ContextAction::GitDiff,
             ));
+            if target_path.is_some_and(|p| p.is_dir()) {
+                items.push(ContextMenuItem::enabled(
+                    if is_bookmarked {
+                        " 󰐃 Remove Bookmark"
+                    } else {
+                        " 󰐃 Pin to Quick Access"
+                    },
+                    ContextAction::ToggleBookmark,
+                ));
+                items.push(ContextMenuItem::enabled(
+                    " 󰋊 Calculate Size",
+                    ContextAction::CalculateDirSize,
+                ));
+            }
             items.push(ContextMenuItem::separator());
             items.push(ContextMenuItem::enabled(
                 " 󰋽 Properties",
@@ -1520,15 +1717,24 @@ impl App {
         }
         let has_target = self.selected_entry().is_some();
         let target_path = self.selected_entry().map(|e| e.path.clone());
+        let is_bookmarked = target_path.as_ref().is_some_and(|p| {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            self.bookmarks.iter().any(|b| b.path == canon)
+        });
         let user_actions = self.user_actions.clone();
         self.context_menu = Some(ContextMenu {
             anchor_x: x,
             anchor_y: y,
             selected: 0,
             scroll_offset: 0,
-            max_visible: 15 + user_actions.len(),
+            max_visible: 17 + user_actions.len(),
             screen_rect: Rect::default(),
-            items: Self::build_context_items(has_target, &user_actions, target_path.as_deref()),
+            items: Self::build_context_items(
+                has_target,
+                &user_actions,
+                target_path.as_deref(),
+                is_bookmarked,
+            ),
             target: None,
         });
     }
@@ -1540,8 +1746,10 @@ impl App {
         if self.context_menu.is_some() {
             return;
         }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let is_bookmarked = self.bookmarks.iter().any(|b| b.path == canon);
         let user_actions = self.user_actions.clone();
-        let mut items = Self::build_context_items(true, &user_actions, Some(&path));
+        let mut items = Self::build_context_items(true, &user_actions, Some(&path), is_bookmarked);
         if path.is_dir() {
             for item in &mut items {
                 if item.action == Some(ContextAction::Paste) {
@@ -1554,7 +1762,7 @@ impl App {
             anchor_y: y,
             selected: 0,
             scroll_offset: 0,
-            max_visible: 15 + user_actions.len(),
+            max_visible: 17 + user_actions.len(),
             screen_rect: Rect::default(),
             items,
             target: Some(path),
@@ -1726,48 +1934,10 @@ impl App {
                     self.set_status_info(format!("Extracting {}…", name_for_status));
                 }
             }
-            ContextAction::Compress => {
-                let sources: Vec<PathBuf> = if !self.tab().multi_selected.is_empty() {
-                    self.tab().multi_selected.iter().cloned().collect()
-                } else if let Some(p) = target {
-                    vec![p]
-                } else if let Some(e) = self.selected_entry() {
-                    vec![e.path.clone()]
-                } else {
-                    Vec::new()
-                };
-                if !sources.is_empty() {
-                    let first_name = sources[0].file_name().unwrap_or_default().to_string_lossy();
-                    let default_archive_name = format!("{}.tar.gz", first_name);
-                    let current_dir = self.tab().current_dir.clone();
-                    self.dialog = Some(Dialog::prompt(
-                        format!(" 󰛫 Compress {} item(s) to archive ", sources.len()),
-                        "Compress",
-                        default_archive_name,
-                        DialogAction::CompressArchive {
-                            sources,
-                            dest_dir: current_dir,
-                        },
-                    ));
-                }
-            }
-            ContextAction::GitDiff => {
-                let target_path = target.or_else(|| self.selected_entry().map(|e| e.path.clone()));
-                if let Some(path) = target_path {
-                    if let Some(diff) = crate::fs::git::get_git_diff(&path) {
-                        self.set_status_info(format!(
-                            "Diff for {:?} loaded in preview",
-                            path.file_name().unwrap_or_default()
-                        ));
-                        self.preview_text = Some(Some(diff));
-                        self.show_preview = true;
-                    } else {
-                        self.set_status_info(
-                            "No git modifications found for this file".to_string(),
-                        );
-                    }
-                }
-            }
+            ContextAction::Compress => self.request_compress(target),
+            ContextAction::GitDiff => self.request_git_diff(target),
+            ContextAction::ToggleBookmark => self.toggle_bookmark(target),
+            ContextAction::CalculateDirSize => self.request_calculate_dir_size(target),
             ContextAction::UserAction(idx) => self.run_user_action_for(idx, target),
         }
     }
@@ -2221,11 +2391,7 @@ impl App {
                     .prompt
                     .map(|p| p.buffer.trim().to_string())
                     .unwrap_or_default();
-                let (pat, repl) = if let Some((p, r)) = text.split_once('/') {
-                    (p, r)
-                } else {
-                    (text.as_str(), "")
-                };
+                let (pat, repl) = crate::fs::ops::parse_batch_rename_input(&text);
                 match crate::fs::ops::batch_regex_rename(&sources, pat, repl) {
                     Ok(renamed) => {
                         self.clear_selection();
@@ -2241,16 +2407,17 @@ impl App {
                     .map(|p| p.buffer.trim().to_string())
                     .unwrap_or_default();
                 let archive_path = dest_dir.join(&name);
-                match crate::fs::ops::compress_entries(&archive_path, &sources) {
-                    Ok(p) => {
-                        self.set_status_info(format!(
-                            "Created archive {:?}",
-                            p.file_name().unwrap_or_default()
-                        ));
-                        self.refresh();
-                    }
-                    Err(e) => self.set_status_error(e),
-                }
+                let total = sources.len().max(1);
+                let id = self.ops_worker.compress(sources, archive_path);
+                self.active_ops.push(ActiveOp {
+                    id,
+                    label: "Compressing".to_string(),
+                    done: 0,
+                    total,
+                    current: name.clone(),
+                    cancelling: false,
+                });
+                self.set_status_info(format!("Compressing to {:?}…", name));
             }
             DialogAction::CreateFolder(parent) => {
                 let name = dialog
@@ -2574,11 +2741,59 @@ impl App {
         self.request_rename_path(entry.path);
     }
 
+    /// `Ctrl+R` — opens the Batch Regex Rename dialog for multi-selected items
+    /// (or all visible entries in the current directory when nothing is multi-selected).
+    pub fn request_batch_rename_selection(&mut self) {
+        let mut sources: Vec<PathBuf> = if !self.tab().multi_selected.is_empty() {
+            self.tab().multi_selected.iter().cloned().collect()
+        } else {
+            (0..self.visible_len())
+                .filter_map(|i| self.tab().visible_entry_at(i).map(|e| e.path.clone()))
+                .collect()
+        };
+        sources.sort();
+        if sources.is_empty() {
+            self.set_status_info("No items to batch rename".to_string());
+            return;
+        }
+        self.request_batch_rename(sources);
+    }
+
+    /// `Alt+C` / context menu — opens the Compress Archive dialog for selection or target.
+    pub fn request_compress(&mut self, target: Option<PathBuf>) {
+        let mut sources: Vec<PathBuf> = if !self.tab().multi_selected.is_empty() {
+            self.tab().multi_selected.iter().cloned().collect()
+        } else if let Some(p) = target {
+            vec![p]
+        } else if let Some(e) = self.selected_entry() {
+            vec![e.path.clone()]
+        } else {
+            Vec::new()
+        };
+        sources.sort();
+        if sources.is_empty() {
+            self.set_status_info("No items selected to compress".to_string());
+            return;
+        }
+        let first_name = sources[0].file_name().unwrap_or_default().to_string_lossy();
+        let default_archive_name = format!("{}.tar.gz", first_name);
+        let current_dir = self.tab().current_dir.clone();
+        self.dialog = Some(Dialog::prompt(
+            format!(" 󰛫 Compress {} item(s) to archive ", sources.len()),
+            "Compress",
+            default_archive_name,
+            DialogAction::CompressArchive {
+                sources,
+                dest_dir: current_dir,
+            },
+        ));
+    }
+
     /// Batch regex rename dialog for multiple selected files.
     pub fn request_batch_rename(&mut self, sources: Vec<PathBuf>) {
         self.dialog = Some(Dialog::prompt(
             format!(
-                " 󰈔 Batch Regex Rename ({} files) — format: regex/replacement ",
+                " 󰈔 Batch Regex Rename ({} items) — regex/replacement ",
                 sources.len()
             ),
             "Batch Rename",
@@ -2789,6 +3004,15 @@ impl App {
             return;
         }
 
+        // Keep a loaded git diff intact while the cursor stays on the same path
+        // (including directories where normal file preview would otherwise clear it)
+        if self.preview_is_diff
+            && self.preview_pending_path.is_none()
+            && self.preview_loaded_path == self.selected_entry().map(|e| e.path.clone())
+        {
+            return;
+        }
+
         let want = self
             .selected_entry()
             .filter(|e| !e.is_dir)
@@ -2906,6 +3130,24 @@ impl App {
         self.preview_hex = None;
         self.preview_mime = None;
         self.preview_sha256 = None;
+        self.preview_scroll = 0;
+        self.preview_total_lines = 0;
+        self.preview_visible_lines = 0;
+        self.preview_is_diff = false;
+    }
+
+    /// Scrolls the preview content viewport by `delta` lines (clamped to content bounds).
+    pub fn scroll_preview(&mut self, delta: i32) {
+        let max_scroll = self
+            .preview_total_lines
+            .saturating_sub(self.preview_visible_lines.max(1));
+        self.preview_scroll = if delta >= 0 {
+            self.preview_scroll
+                .saturating_add(delta as usize)
+                .min(max_scroll)
+        } else {
+            self.preview_scroll.saturating_sub((-delta) as usize)
+        };
     }
 
     pub fn set_status_info(&mut self, text: String) {
@@ -3326,9 +3568,22 @@ impl App {
                 self.request_permanent_delete();
             }
 
-            // Rename (F2) & create folder/file
+            // Rename (F2), Batch Rename (Ctrl+R), Compress (Alt+C),
+            // Bookmark pin (Ctrl+B), Dir size (Alt+S) & create folder/file
             (KeyModifiers::NONE, KeyCode::F(2)) => {
                 self.request_rename();
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('r')) => {
+                self.request_batch_rename_selection();
+            }
+            (KeyModifiers::ALT, KeyCode::Char('c')) => {
+                self.request_compress(None);
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
+                self.toggle_bookmark(None);
+            }
+            (KeyModifiers::ALT, KeyCode::Char('s')) => {
+                self.request_calculate_dir_size(None);
             }
             // Terminals differ: Ctrl+Shift+N arrives as Shift+'n' or as 'N'
             (mods, KeyCode::Char('n'))
@@ -3445,6 +3700,10 @@ impl App {
                     self.navigate_to(path);
                     self.focus = Focus::MainTable;
                 }
+            }
+            // Toggle bookmark pin for selected sidebar directory
+            (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
+                self.toggle_bookmark(None);
             }
             (KeyModifiers::NONE, KeyCode::Tab) => {
                 self.advance_focus(false);
@@ -3662,15 +3921,44 @@ impl App {
     }
 
     fn handle_preview_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
+        let page = (self.preview_visible_lines.saturating_sub(1)).max(10) as i32;
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Char('q'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('q')) => {
+                self.should_quit = true;
+            }
+            (KeyModifiers::NONE, KeyCode::Esc) => {
                 self.focus = Focus::MainTable;
             }
-            KeyCode::Tab => {
+            (KeyModifiers::NONE, KeyCode::Down) | (KeyModifiers::NONE, KeyCode::Char('j')) => {
+                self.scroll_preview(1);
+            }
+            (KeyModifiers::NONE, KeyCode::Up) | (KeyModifiers::NONE, KeyCode::Char('k')) => {
+                self.scroll_preview(-1);
+            }
+            (KeyModifiers::NONE, KeyCode::PageDown)
+            | (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                self.scroll_preview(page);
+            }
+            (KeyModifiers::NONE, KeyCode::PageUp) | (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+                self.scroll_preview(-page);
+            }
+            (KeyModifiers::NONE, KeyCode::Home) | (KeyModifiers::NONE, KeyCode::Char('g')) => {
+                self.preview_scroll = 0;
+            }
+            (KeyModifiers::NONE, KeyCode::End) | (KeyModifiers::SHIFT, KeyCode::Char('G')) => {
+                self.preview_scroll = self
+                    .preview_total_lines
+                    .saturating_sub(self.preview_visible_lines.max(1));
+            }
+            (KeyModifiers::NONE, KeyCode::Tab) => {
                 self.advance_focus(false);
             }
-            KeyCode::BackTab => {
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::BackTab) => {
                 self.advance_focus(true);
+            }
+            (KeyModifiers::NONE, KeyCode::Char('?')) | (KeyModifiers::NONE, KeyCode::F(1)) => {
+                self.show_help = true;
             }
             _ => {}
         }
@@ -4045,6 +4333,8 @@ impl App {
                     self.context_menu_move_selection(1);
                 } else if Self::point_in_rect(mouse.column, mouse.row, self.sidebar_rect) {
                     self.scroll_sidebar(1);
+                } else if Self::point_in_rect(mouse.column, mouse.row, self.preview_rect) {
+                    self.scroll_preview(3);
                 } else if self.visible_len() > 0 {
                     self.tab_mut().table_selected_index =
                         (self.tab().table_selected_index + 3).min(self.visible_len() - 1);
@@ -4055,6 +4345,8 @@ impl App {
                     self.context_menu_move_selection(-1);
                 } else if Self::point_in_rect(mouse.column, mouse.row, self.sidebar_rect) {
                     self.scroll_sidebar(-1);
+                } else if Self::point_in_rect(mouse.column, mouse.row, self.preview_rect) {
+                    self.scroll_preview(-3);
                 } else {
                     self.tab_mut().table_selected_index =
                         self.tab().table_selected_index.saturating_sub(3);

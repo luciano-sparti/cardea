@@ -135,6 +135,19 @@ impl OpsWorker {
         id
     }
 
+    /// Compresses `sources` into `dest_archive` on the blocking thread pool,
+    /// streaming progress/completion back via `OpsProgress` and `OpsFinished`.
+    pub fn compress(&self, sources: Vec<PathBuf>, dest_archive: PathBuf) -> u64 {
+        let (id, cancel) = self.new_job();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                run_compress(id, sources, dest_archive, &tx, &cancel)
+            });
+        });
+        id
+    }
+
     fn submit(&self, job: OpJob) -> u64 {
         let (id, cancel) = self.new_job();
         let tx = self.event_tx.clone();
@@ -173,6 +186,56 @@ fn report_progress(
             .to_string_lossy()
             .to_string(),
     });
+}
+
+fn run_compress(
+    job_id: u64,
+    sources: Vec<PathBuf>,
+    dest_archive: PathBuf,
+    tx: &UnboundedSender<AppEvent>,
+    cancelled: &AtomicBool,
+) {
+    let total = sources.len().max(1);
+    if cancelled.load(Ordering::Relaxed) {
+        let _ = tx.send(AppEvent::OpsFinished {
+            job_id,
+            label: "Compressed".to_string(),
+            succeeded: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            dest: dest_archive.parent().map(Path::to_path_buf),
+            cancelled: true,
+        });
+        return;
+    }
+
+    report_progress(tx, job_id, 0, total, &dest_archive);
+
+    match crate::fs::ops::compress_entries(&dest_archive, &sources) {
+        Ok(_) => {
+            report_progress(tx, job_id, total, total, &dest_archive);
+            let _ = tx.send(AppEvent::OpsFinished {
+                job_id,
+                label: "Compressed".to_string(),
+                succeeded: sources.len(),
+                skipped: 0,
+                errors: Vec::new(),
+                dest: dest_archive.parent().map(Path::to_path_buf),
+                cancelled: false,
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(AppEvent::OpsFinished {
+                job_id,
+                label: "Compressed".to_string(),
+                succeeded: 0,
+                skipped: 0,
+                errors: vec![(dest_archive.clone(), e)],
+                dest: dest_archive.parent().map(Path::to_path_buf),
+                cancelled: false,
+            });
+        }
+    }
 }
 
 fn run_trash_delete(

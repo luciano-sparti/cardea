@@ -51,51 +51,169 @@ pub fn rename_entry(from: &Path, to_name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-pub fn batch_regex_rename(
+/// One planned file rename produced by [`plan_batch_regex_rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRenameItem {
+    pub source: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub target: PathBuf,
+}
+
+/// Live preview outcome for batch regex renaming, used by both the modal
+/// preview table and [`batch_regex_rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchRenamePreview {
+    EmptyPattern,
+    InvalidRegex(String),
+    NoMatches,
+    Collision(String),
+    Ready(Vec<BatchRenameItem>),
+}
+
+/// Splits a batch-rename prompt string (`pattern/replacement`) into `(pattern, replacement)`.
+pub fn parse_batch_rename_input(input: &str) -> (&str, &str) {
+    let trimmed = input.trim();
+    if let Some((pat, repl)) = trimmed.split_once('/') {
+        (pat, repl)
+    } else {
+        (trimmed, "")
+    }
+}
+
+/// Computes the rename plan for `sources` without touching the filesystem,
+/// surfacing regex syntax errors, invalid filenames, and target collisions.
+pub fn plan_batch_regex_rename(
     sources: &[PathBuf],
     pattern: &str,
     replacement: &str,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let re = regex::Regex::new(pattern).map_err(|e| format!("Invalid regex pattern: {}", e))?;
+) -> BatchRenamePreview {
+    if pattern.is_empty() {
+        return BatchRenamePreview::EmptyPattern;
+    }
+
+    let re = match regex::Regex::new(pattern) {
+        Ok(re) => re,
+        Err(e) => return BatchRenamePreview::InvalidRegex(format!("Invalid regex pattern: {}", e)),
+    };
 
     let mut planned = Vec::new();
     let mut targets_seen = std::collections::HashSet::new();
 
     for src in sources {
         let parent = src.parent().unwrap_or_else(|| Path::new("/"));
-        let old_name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("Invalid file name: {:?}", src))?;
+        let Some(old_name) = src.file_name().and_then(|n| n.to_str()) else {
+            return BatchRenamePreview::Collision(format!("Invalid file name: {:?}", src));
+        };
 
         let new_name = re.replace_all(old_name, replacement).to_string();
         if new_name == old_name {
-            continue; // No change
+            continue;
+        }
+        if new_name.is_empty()
+            || new_name == "."
+            || new_name == ".."
+            || new_name.contains('/')
+            || new_name.contains('\0')
+        {
+            return BatchRenamePreview::Collision(format!(
+                "Invalid replacement name {:?} for {:?}",
+                new_name, old_name
+            ));
         }
 
         let target = parent.join(&new_name);
 
         if target.exists() && !sources.contains(&target) {
-            return Err(format!("Destination file already exists: {:?}", target));
+            return BatchRenamePreview::Collision(format!(
+                "Destination file already exists: {:?}",
+                target
+            ));
         }
 
         if !targets_seen.insert(target.clone()) {
-            return Err(format!("Collision: multiple files rename to {:?}", target));
+            return BatchRenamePreview::Collision(format!(
+                "Collision: multiple files rename to {:?}",
+                target
+            ));
         }
 
-        planned.push((src.clone(), target));
+        planned.push(BatchRenameItem {
+            source: src.clone(),
+            old_name: old_name.to_string(),
+            new_name,
+            target,
+        });
     }
 
     if planned.is_empty() {
-        return Err("No files matched the regex pattern or required changes".to_string());
+        BatchRenamePreview::NoMatches
+    } else {
+        BatchRenamePreview::Ready(planned)
     }
+}
 
-    // Execute renames
-    let mut completed = Vec::new();
-    for (src, target) in planned {
-        std::fs::rename(&src, &target)
-            .map_err(|e| format!("Failed to rename {:?} to {:?}: {}", src, target, e))?;
-        completed.push((src, target));
+pub fn batch_regex_rename(
+    sources: &[PathBuf],
+    pattern: &str,
+    replacement: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let planned = match plan_batch_regex_rename(sources, pattern, replacement) {
+        BatchRenamePreview::EmptyPattern => {
+            return Err("Regex pattern cannot be empty".to_string());
+        }
+        BatchRenamePreview::InvalidRegex(e) | BatchRenamePreview::Collision(e) => return Err(e),
+        BatchRenamePreview::NoMatches => {
+            return Err("No files matched the regex pattern or required changes".to_string());
+        }
+        BatchRenamePreview::Ready(items) => items,
+    };
+
+    // If any target path is also a source in this batch (e.g. swap or shift),
+    // stage through temporary names first so intermediate renames cannot clobber.
+    let source_set: std::collections::HashSet<&PathBuf> =
+        planned.iter().map(|i| &i.source).collect();
+    let needs_staging = planned.iter().any(|i| source_set.contains(&i.target));
+
+    let mut completed = Vec::with_capacity(planned.len());
+    if needs_staging {
+        let mut staged = Vec::with_capacity(planned.len());
+        for (idx, item) in planned.iter().enumerate() {
+            let parent = item.source.parent().unwrap_or_else(|| Path::new("/"));
+            let mut tmp = parent.join(format!(".cardea_rename_{}_{}", std::process::id(), idx));
+            let mut suffix = 0u32;
+            while tmp.exists() {
+                suffix += 1;
+                tmp = parent.join(format!(
+                    ".cardea_rename_{}_{}_{}",
+                    std::process::id(),
+                    idx,
+                    suffix
+                ));
+            }
+            std::fs::rename(&item.source, &tmp)
+                .map_err(|e| format!("Failed to stage {:?} to {:?}: {}", item.source, tmp, e))?;
+            staged.push((tmp, item));
+        }
+        for (tmp, item) in staged {
+            std::fs::rename(&tmp, &item.target).map_err(|e| {
+                format!(
+                    "Failed to rename {:?} to {:?}: {}",
+                    item.source, item.target, e
+                )
+            })?;
+            completed.push((item.source.clone(), item.target.clone()));
+        }
+    } else {
+        for item in planned {
+            std::fs::rename(&item.source, &item.target).map_err(|e| {
+                format!(
+                    "Failed to rename {:?} to {:?}: {}",
+                    item.source, item.target, e
+                )
+            })?;
+            completed.push((item.source, item.target));
+        }
     }
 
     Ok(completed)

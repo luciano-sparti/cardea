@@ -1,6 +1,6 @@
 [package]
 name = "cardea"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.93"
 authors = ["Cardea Contributors"]
@@ -8,7 +8,6 @@ description = "A keyboard-driven, mouse-capable terminal file explorer with clas
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/Luciano-Sparti/cardea"
-homepage = "https://github.com/Luciano-Sparti/cardea"
 keywords = ["tui", "file-manager", "ratatui", "explorer", "terminal"]
 categories = ["command-line-utilities", "filesystem"]
 include = [

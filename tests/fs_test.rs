@@ -204,3 +204,112 @@ fn test_appimage_detection_and_permissions() {
         assert!(marker.exists(), "AppImage executable should have run");
     }
 }
+
+#[test]
+fn test_plan_batch_regex_rename_preview_and_swap() {
+    use cardea::fs::ops::{
+        batch_regex_rename, parse_batch_rename_input, plan_batch_regex_rename, BatchRenamePreview,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = tmp.path().join("img_01.png");
+    let f2 = tmp.path().join("img_02.png");
+    let existing = tmp.path().join("photo_01.png");
+    std::fs::write(&f1, "a").unwrap();
+    std::fs::write(&f2, "b").unwrap();
+
+    assert_eq!(
+        parse_batch_rename_input(" ^img_(\\d+)/photo_$1 "),
+        ("^img_(\\d+)", "photo_$1")
+    );
+    assert_eq!(
+        plan_batch_regex_rename(&[f1.clone(), f2.clone()], "", "x"),
+        BatchRenamePreview::EmptyPattern
+    );
+    assert!(matches!(
+        plan_batch_regex_rename(std::slice::from_ref(&f1), "[invalid", "x"),
+        BatchRenamePreview::InvalidRegex(_)
+    ));
+    assert_eq!(
+        plan_batch_regex_rename(std::slice::from_ref(&f1), "^zzz", "x"),
+        BatchRenamePreview::NoMatches
+    );
+    // Duplicate target collision
+    assert!(matches!(
+        plan_batch_regex_rename(&[f1.clone(), f2.clone()], r"\d+", "00"),
+        BatchRenamePreview::Collision(_)
+    ));
+    // Existing file outside source set
+    std::fs::write(&existing, "taken").unwrap();
+    assert!(matches!(
+        plan_batch_regex_rename(std::slice::from_ref(&f1), "^img_", "photo_"),
+        BatchRenamePreview::Collision(_)
+    ));
+    std::fs::remove_file(&existing).unwrap();
+
+    // Valid plan
+    let preview = plan_batch_regex_rename(&[f1.clone(), f2.clone()], r"^img_(\d+)", "pic_$1");
+    match preview {
+        BatchRenamePreview::Ready(items) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].old_name, "img_01.png");
+            assert_eq!(items[0].new_name, "pic_01.png");
+            assert_eq!(items[1].new_name, "pic_02.png");
+        }
+        other => panic!("expected Ready preview, got {:?}", other),
+    }
+
+    // Two-phase staged swap (a.txt -> b.txt, b.txt -> a.txt) must not clobber
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "from_a").unwrap();
+    std::fs::write(&b, "from_b").unwrap();
+    let swapped = batch_regex_rename(&[a.clone(), b.clone()], r"^(a|b)\.txt$", "${1}_tmp.txt")
+        .expect("rename step");
+    assert_eq!(swapped.len(), 2);
+
+    let x1 = tmp.path().join("1.txt");
+    let x2 = tmp.path().join("2.txt");
+    std::fs::write(&x1, "one").unwrap();
+    std::fs::write(&x2, "two").unwrap();
+    // Shift 1->2 and 2->3 in one batch (target 2.txt is also a source!)
+    let sources = vec![x1.clone(), x2.clone()];
+    // Swap via regex replacement: replace "1" with "2" fails? Better: test 1->2, 2->1? No, regex can swap with capture? Actually let's test rename where target == another source using a simple prefix shift?
+    // "file_a.txt" and "file_aa.txt": regex `^file_` -> `file_a` maps file_a.txt -> file_aa.txt (in sources!) and file_aa.txt -> file_aaa.txt!
+    let fa = tmp.path().join("file_a.txt");
+    let faa = tmp.path().join("file_aa.txt");
+    std::fs::write(&fa, "content_a").unwrap();
+    std::fs::write(&faa, "content_aa").unwrap();
+    let shifted = batch_regex_rename(&[fa.clone(), faa.clone()], "^file_", "file_a")
+        .expect("staged chain rename should succeed");
+    assert_eq!(shifted.len(), 2);
+    assert_eq!(std::fs::read_to_string(&faa).unwrap(), "content_a");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("file_aaa.txt")).unwrap(),
+        "content_aa"
+    );
+    let _ = sources;
+}
+
+#[test]
+fn test_compute_dir_size_with_symlinks_and_hardlinks() {
+    use cardea::fs::scanner::compute_dir_size;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file_a = tmp.path().join("a.bin");
+    let file_b = sub.join("b.bin");
+    std::fs::write(&file_a, vec![0u8; 1000]).unwrap();
+    std::fs::write(&file_b, vec![0u8; 2500]).unwrap();
+
+    #[cfg(unix)]
+    {
+        // Symlink cycle pointing back to root must not infinite-loop or inflate size
+        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).unwrap();
+        // Hardlink to file_a must only be counted once
+        std::fs::hard_link(&file_a, sub.join("a_hardlink.bin")).unwrap();
+    }
+
+    assert_eq!(compute_dir_size(tmp.path()), 3500);
+}

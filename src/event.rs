@@ -42,6 +42,21 @@ pub enum AppEvent {
         path: PathBuf,
         children: Vec<PathBuf>,
     },
+    /// Async git repository status for a directory
+    GitStatusLoaded {
+        dir: PathBuf,
+        status: Option<crate::fs::git::GitRepoStatus>,
+    },
+    /// Async unified git diff for a file or directory
+    GitDiffLoaded {
+        path: PathBuf,
+        diff: Option<String>,
+    },
+    /// Async recursive directory size calculation result
+    DirSizeCalculated {
+        path: PathBuf,
+        bytes: u64,
+    },
 
     // Preview Events
     PreviewLoaded {

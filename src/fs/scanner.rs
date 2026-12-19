@@ -285,6 +285,89 @@ impl AsyncScanner {
 
         search_id
     }
+
+    /// Queries git status for `dir` off the UI thread and posts `GitStatusLoaded`.
+    pub fn load_git_status(&self, dir: PathBuf) {
+        let event_tx = self.event_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let status = crate::fs::git::query_git_status(&dir);
+            let _ = event_tx.send(AppEvent::GitStatusLoaded { dir, status });
+        });
+    }
+
+    /// Loads `git diff` for `path` off the UI thread and posts `GitDiffLoaded`.
+    pub fn load_git_diff(&self, path: PathBuf) {
+        let event_tx = self.event_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let diff = crate::fs::git::get_git_diff(&path);
+            let _ = event_tx.send(AppEvent::GitDiffLoaded { path, diff });
+        });
+    }
+
+    /// Recursively computes the disk usage of `path` off the UI thread and posts
+    /// `DirSizeCalculated`. Symlinks are not followed and Unix hardlinks are
+    /// deduplicated by `(dev, ino)` so cycles and hardlink farms are safe.
+    pub fn calculate_dir_size(&self, path: PathBuf) {
+        let event_tx = self.event_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = compute_dir_size(&path);
+            let _ = event_tx.send(AppEvent::DirSizeCalculated { path, bytes });
+        });
+    }
+}
+
+/// Computes total byte size of a file or directory recursively without
+/// following symlinks, guarding against directory cycles and counting
+/// multi-linked Unix inodes at most once.
+pub fn compute_dir_size(root: &std::path::Path) -> u64 {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if !root_meta.is_dir() {
+        return root_meta.len();
+    }
+
+    let mut total: u64 = 0;
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        if let Ok(canon) = dir.canonicalize() {
+            if !visited_dirs.insert(canon) {
+                continue;
+            }
+        }
+
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in read_dir.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                }
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+
+    total
 }
 
 /// Extensions decoded as images for graphics-protocol previews.

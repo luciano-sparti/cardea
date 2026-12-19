@@ -324,6 +324,13 @@ impl Default for LayoutConfig {
     }
 }
 
+/// A user-pinned Quick Access bookmark persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkConfig {
+    pub name: String,
+    pub path: PathBuf,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Schema version; absent on legacy (pre-versioning) files and treated
@@ -343,6 +350,10 @@ pub struct Config {
     /// Keybinding remaps ([[remap]] tables): intercept `from` and treat as `to`
     #[serde(default)]
     pub remap: Vec<KeyRemap>,
+    /// Custom Quick Access bookmarks ([[bookmarks]] tables); when empty,
+    /// Cardea falls back to standard XDG places.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<BookmarkConfig>,
 }
 
 impl Config {
@@ -431,6 +442,7 @@ impl Config {
             actions: self.actions.clone(),
             custom_theme: self.custom_theme.clone(),
             remap: self.remap.clone(),
+            bookmarks: self.bookmarks.clone(),
         };
 
         if let Some(parent) = path.parent() {

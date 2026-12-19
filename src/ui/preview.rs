@@ -12,16 +12,16 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let is_focused = app.focus == Focus::Preview;
     app.preview_rect = area;
 
-    let block = Block::default()
-        .title(" 󰋽 Preview ")
-        .borders(Borders::ALL)
-        .border_style(theme.style_border(is_focused))
-        .style(Style::default().bg(theme.bg));
+    let inner_width = area.width.saturating_sub(2);
+    let inner_height = area.height.saturating_sub(2);
 
-    let inner_area = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner_area.height == 0 || inner_area.width == 0 {
+    if inner_height == 0 || inner_width == 0 {
+        let block = Block::default()
+            .title(" 󰋽 Preview ")
+            .borders(Borders::ALL)
+            .border_style(theme.style_border(is_focused))
+            .style(Style::default().bg(theme.bg));
+        f.render_widget(block, area);
         return;
     }
 
@@ -30,6 +30,15 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let entry = match selected_entry {
         Some(e) => e,
         None => {
+            app.preview_total_lines = 0;
+            app.preview_visible_lines = 0;
+            let block = Block::default()
+                .title(" 󰋽 Preview ")
+                .borders(Borders::ALL)
+                .border_style(theme.style_border(is_focused))
+                .style(Style::default().bg(theme.bg));
+            let inner_area = block.inner(area);
+            f.render_widget(block, area);
             let p = Paragraph::new("\n  No item selected").style(
                 Style::default()
                     .fg(theme.status_fg)
@@ -40,10 +49,10 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         }
     };
 
-    let mut lines = Vec::new();
+    let mut header_lines = Vec::new();
 
     // Metadata header
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled(
             format!(" {} ", crate::icons::file_icon(&entry, app.icon_style)),
             Style::default().fg(theme.accent),
@@ -54,22 +63,30 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         ),
     ]));
 
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled(" Type: ", Style::default().fg(theme.status_fg)),
         Span::styled(format!("{:?}", entry.kind), Style::default().fg(theme.fg)),
     ]));
 
-    lines.push(Line::from(vec![
+    let size_display = if entry.is_dir {
+        app.dir_sizes
+            .get(&entry.path)
+            .map(|&bytes| crate::fs::format_size(bytes))
+            .unwrap_or_else(|| entry.formatted_size())
+    } else {
+        entry.formatted_size()
+    };
+    header_lines.push(Line::from(vec![
         Span::styled(" Size: ", Style::default().fg(theme.status_fg)),
-        Span::styled(entry.formatted_size(), Style::default().fg(theme.fg)),
+        Span::styled(size_display, Style::default().fg(theme.fg)),
     ]));
 
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled(" Modified: ", Style::default().fg(theme.status_fg)),
         Span::styled(entry.formatted_modified(), Style::default().fg(theme.fg)),
     ]));
 
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled(" Perms: ", Style::default().fg(theme.status_fg)),
         Span::styled(
             entry.formatted_permissions(),
@@ -79,7 +96,7 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 
     // Metadata inspector extras (computed off-thread with the preview)
     if let Some(mime) = &app.preview_mime {
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled(" MIME: ", Style::default().fg(theme.status_fg)),
             Span::styled(mime.clone(), Style::default().fg(theme.fg)),
         ]));
@@ -87,14 +104,14 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     if let Some(sha) = &app.preview_sha256 {
         // Full digests wrap badly in a narrow panel; show a recognizable prefix
         let shown: String = sha.chars().take(16).collect();
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled(" SHA256: ", Style::default().fg(theme.status_fg)),
             Span::styled(format!("{}…", shown), Style::default().fg(theme.fg)),
         ]));
     }
 
     if let Some(ref target) = entry.symlink_target {
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled(" Target: ", Style::default().fg(theme.status_fg)),
             Span::styled(
                 target.to_string_lossy().to_string(),
@@ -103,46 +120,67 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         ]));
     }
 
-    lines.push(Line::from(vec![Span::styled(
+    header_lines.push(Line::from(vec![Span::styled(
         " ───────────────────────",
         Style::default().fg(theme.border),
     )]));
 
-    // Content area (loaded asynchronously via AsyncScanner::load_preview).
+    let header_len = header_lines.len();
+    let content_height = (inner_height as usize).saturating_sub(header_len);
+
+    // Content area (loaded asynchronously via AsyncScanner::load_preview or load_git_diff).
     // Image files reserve the space below the metadata header for the
-    // graphics-protocol render; everything else streams text lines.
+    // graphics-protocol render; everything else streams scrollable text lines.
     let mut image_slot: Option<Rect> = None;
-    if entry.is_dir {
-        lines.push(Line::from(vec![Span::styled(
+    let mut content_lines: Vec<Line<'static>> = Vec::new();
+    let mut is_scrollable_content = false;
+
+    if app.preview_is_diff
+        && app.preview_loaded_path.as_ref() == Some(&entry.path)
+        && matches!(&app.preview_text, Some(Some(_)))
+    {
+        if let Some(Some(diff_text)) = &app.preview_text {
+            is_scrollable_content = true;
+            content_lines = render_diff_lines(diff_text, theme);
+        }
+    } else if entry.is_dir {
+        content_lines.push(Line::from(vec![Span::styled(
             "  [Directory - Press Enter to browse]",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::ITALIC),
         )]));
+        if !app.dir_sizes.contains_key(&entry.path) {
+            content_lines.push(Line::from(vec![Span::styled(
+                "  [Press Alt+S to calculate size]",
+                Style::default()
+                    .fg(theme.status_fg)
+                    .add_modifier(Modifier::ITALIC),
+            )]));
+        }
     } else if app.preview_loaded_path.as_ref() == Some(&entry.path)
         && app.preview_image_protocol.is_some()
     {
         // Dimensions hint first, so the reserved slot starts BELOW it
         let (img_w, img_h) = app.preview_image_dims.unwrap_or((0, 0));
-        lines.push(Line::from(vec![Span::styled(
+        header_lines.push(Line::from(vec![Span::styled(
             format!("  [{img_w}\u{d7}{img_h} image]"),
             Style::default()
                 .fg(theme.status_fg)
                 .add_modifier(Modifier::ITALIC),
         )]));
-        let meta_lines = lines.len() as u16;
+        let meta_lines = header_lines.len() as u16;
         let avail = Rect {
-            x: inner_area.x,
-            y: inner_area.y + meta_lines,
-            width: inner_area.width,
-            height: inner_area.height.saturating_sub(meta_lines),
+            x: area.x + 1,
+            y: area.y + 1 + meta_lines,
+            width: inner_width,
+            height: inner_height.saturating_sub(meta_lines),
         };
         image_slot = Some(app.centered_image_rect(avail));
     } else if app.preview_loaded_path.as_ref() == Some(&entry.path) {
         match &app.preview_text {
             Some(Some(text)) => {
-                let max_lines = inner_area.height.saturating_sub(7) as usize;
-                let total = text.lines().count();
+                is_scrollable_content = true;
 
                 // Markdown files get a custom formatted renderer that
                 // understands headers, bold, italic, code blocks, lists, etc.
@@ -153,24 +191,21 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
                     .unwrap_or(false);
 
                 if is_markdown {
-                    let rendered = crate::ui::markdown::render_markdown(text, theme);
-                    for line in rendered.into_iter().take(max_lines) {
-                        lines.push(line);
-                    }
+                    content_lines = crate::ui::markdown::render_markdown(text, theme);
                 } else if let Some(styled) = &app.preview_styled {
                     // Syntax-highlighted rendering when a syntect definition
                     // matched; line numbers keep the theme's own styling
-                    for (i, line) in styled.iter().take(max_lines).enumerate() {
+                    for (i, line) in styled.iter().enumerate() {
                         let mut spans = vec![Span::styled(
                             format!("{:3} ", i + 1),
                             Style::default().fg(theme.border),
                         )];
                         spans.extend(line.spans.iter().cloned());
-                        lines.push(Line::from(spans));
+                        content_lines.push(Line::from(spans));
                     }
                 } else {
-                    for (i, line) in text.lines().take(max_lines).enumerate() {
-                        lines.push(Line::from(vec![
+                    for (i, line) in text.lines().enumerate() {
+                        content_lines.push(Line::from(vec![
                             Span::styled(
                                 format!("{:3} ", i + 1),
                                 Style::default().fg(theme.border),
@@ -179,29 +214,12 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
                         ]));
                     }
                 }
-                if total > max_lines {
-                    lines.push(Line::from(vec![Span::styled(
-                        format!("  … {} more lines", total - max_lines),
-                        Style::default()
-                            .fg(theme.status_fg)
-                            .add_modifier(Modifier::ITALIC),
-                    )]));
-                }
             }
             Some(None) => {
                 // Binary content: xxd-style hex dump (no line numbers)
                 if let Some(dump) = &app.preview_hex {
-                    let max_lines = inner_area.height.saturating_sub(8) as usize;
+                    is_scrollable_content = true;
                     for (i, line) in dump.lines().enumerate() {
-                        if i >= max_lines {
-                            lines.push(Line::from(Span::styled(
-                                "  … truncated",
-                                Style::default()
-                                    .fg(theme.status_fg)
-                                    .add_modifier(Modifier::ITALIC),
-                            )));
-                            break;
-                        }
                         let style = if i < 2 {
                             Style::default()
                                 .fg(theme.accent)
@@ -209,10 +227,10 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
                         } else {
                             Style::default().fg(theme.fg)
                         };
-                        lines.push(Line::from(Span::styled(line.to_string(), style)));
+                        content_lines.push(Line::from(Span::styled(line.to_string(), style)));
                     }
                 } else {
-                    lines.push(Line::from(vec![Span::styled(
+                    content_lines.push(Line::from(vec![Span::styled(
                         "  [Binary or unreadable file]",
                         Style::default()
                             .fg(theme.status_fg)
@@ -223,12 +241,80 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             None => {}
         }
     } else if app.preview_pending_path.as_ref() == Some(&entry.path) {
-        lines.push(Line::from(vec![Span::styled(
+        content_lines.push(Line::from(vec![Span::styled(
             "  Loading preview…",
             Style::default()
                 .fg(theme.status_fg)
                 .add_modifier(Modifier::ITALIC),
         )]));
+    }
+
+    let total_content = content_lines.len();
+    let title = if is_scrollable_content && total_content > 0 {
+        let visible = content_height.max(1);
+        app.preview_total_lines = total_content;
+        app.preview_visible_lines = visible;
+        let max_scroll = total_content.saturating_sub(visible);
+        if app.preview_scroll > max_scroll {
+            app.preview_scroll = max_scroll;
+        }
+        let base = if app.preview_is_diff {
+            "󰊢 Git Diff"
+        } else {
+            "󰋽 Preview"
+        };
+        if total_content > visible {
+            let start = app.preview_scroll + 1;
+            let end = (app.preview_scroll + visible).min(total_content);
+            format!(" {} ({}–{}/{}) ", base, start, end, total_content)
+        } else {
+            format!(" {} ", base)
+        }
+    } else {
+        app.preview_total_lines = 0;
+        app.preview_visible_lines = content_height;
+        app.preview_scroll = 0;
+        if app.preview_is_diff {
+            " 󰊢 Git Diff ".to_string()
+        } else {
+            " 󰋽 Preview ".to_string()
+        }
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(theme.style_border(is_focused))
+        .style(Style::default().bg(theme.bg));
+
+    let inner_area = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines = header_lines;
+    if is_scrollable_content && content_height > 0 {
+        let has_more_below = app.preview_scroll + content_height < total_content;
+        let take_count = if has_more_below && content_height > 1 {
+            content_height - 1
+        } else {
+            content_height
+        };
+        lines.extend(
+            content_lines
+                .into_iter()
+                .skip(app.preview_scroll)
+                .take(take_count),
+        );
+        if has_more_below && content_height > 1 {
+            let remaining = total_content.saturating_sub(app.preview_scroll + take_count);
+            lines.push(Line::from(vec![Span::styled(
+                format!("  … {} more lines (j/k to scroll)", remaining),
+                Style::default()
+                    .fg(theme.status_fg)
+                    .add_modifier(Modifier::ITALIC),
+            )]));
+        }
+    } else {
+        lines.extend(content_lines);
     }
 
     let paragraph = Paragraph::new(lines).style(Style::default().bg(theme.bg));
@@ -247,4 +333,32 @@ pub fn render_preview(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             }
         }
     }
+}
+
+/// Colors unified `git diff` output line-by-line for the preview panel.
+fn render_diff_lines(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
+    diff.lines()
+        .map(|line| {
+            let style = if line.starts_with("diff --git")
+                || line.starts_with("index ")
+                || line.starts_with("+++")
+                || line.starts_with("---")
+            {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else if line.starts_with("@@") {
+                Style::default()
+                    .fg(theme.filter_match)
+                    .add_modifier(Modifier::BOLD)
+            } else if line.starts_with('+') {
+                Style::default().fg(theme.file_exec)
+            } else if line.starts_with('-') {
+                Style::default().fg(theme.status_error)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            Line::from(Span::styled(format!(" {}", line), style))
+        })
+        .collect()
 }

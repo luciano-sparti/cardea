@@ -164,13 +164,31 @@ fn render_dual_pane(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .split(area);
 
     let cfg = table::TableConfig::from_app(app);
+    let cut_paths: &[std::path::PathBuf] = app
+        .clipboard
+        .as_ref()
+        .filter(|c| c.cut)
+        .map(|c| c.paths.as_slice())
+        .unwrap_or(&[]);
+    let overlays = table::TableOverlays {
+        cut_paths,
+        dir_sizes: &app.dir_sizes,
+    };
 
     for pane in 0..2 {
         if pane >= app.tabs.len() {
             break;
         }
         let focused = app.active_tab == pane && app.focus == Focus::MainTable;
-        let rects = table::render_table(f, cfg, &mut app.tabs[pane], columns[pane], theme, focused);
+        let rects = table::render_table(
+            f,
+            cfg,
+            overlays,
+            &mut app.tabs[pane],
+            columns[pane],
+            theme,
+            focused,
+        );
         if focused {
             app.table_header_rects = rects;
         }
@@ -188,14 +206,9 @@ fn render_tab_bar(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let mut chips = Vec::new();
     let mut x = area.x;
     for (i, tab) in app.tabs.iter().enumerate() {
-        let name = tab
-            .current_dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let name = table::dir_display_name(&tab.current_dir);
         let label = format!(" {} ", name);
-        let width = (label.chars().count() as u16 + 2).min(area.width.saturating_sub(x + area.x));
+        let width = (label.chars().count() as u16 + 2).min(area.right().saturating_sub(x));
         if width == 0 {
             break;
         }
@@ -233,7 +246,7 @@ fn render_tab_bar(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             },
         });
         x += width;
-        if x >= area.width {
+        if x >= area.right() {
             break;
         }
     }

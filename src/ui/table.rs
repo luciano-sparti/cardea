@@ -9,6 +9,30 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table},
     Frame,
 };
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Returns a non-empty display name for a directory (falls back to `"/"` for root).
+pub fn dir_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// Borrowed per-app overlays rendered alongside directory entries without
+/// conflicting with mutable borrows of `App::tabs`.
+#[derive(Debug, Clone, Copy)]
+pub struct TableOverlays<'a> {
+    pub cut_paths: &'a [PathBuf],
+    pub dir_sizes: &'a HashMap<PathBuf, u64>,
+}
+
+impl<'a> TableOverlays<'a> {
+    fn is_cut(&self, path: &Path) -> bool {
+        self.cut_paths.iter().any(|p| p == path)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ColumnHeaderRect {
@@ -47,6 +71,7 @@ impl TableConfig {
 pub fn render_table(
     f: &mut Frame,
     cfg: TableConfig,
+    overlays: TableOverlays<'_>,
     tab: &mut Tab,
     area: Rect,
     theme: &Theme,
@@ -68,10 +93,7 @@ pub fn render_table(
     } else {
         format!(
             " {} ({} items{}) ",
-            tab.current_dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
+            dir_display_name(&tab.current_dir),
             tab.filtered_indices.len(),
             if tab.multi_selected.is_empty() {
                 String::new()
@@ -229,6 +251,7 @@ pub fn render_table(
             let is_selected =
                 tab.table_scroll_offset + rel_idx == tab.table_selected_index && focused;
             let is_multi_checked = tab.multi_selected.contains(&entry.path);
+            let is_cut = overlays.is_cut(&entry.path);
 
             let icon_str = crate::icons::file_icon(entry, cfg.icon_style);
 
@@ -267,7 +290,7 @@ pub fn render_table(
             // `$LS_COLORS` overrides the theme palette when enabled and a
             // rule matched; the theme's bold-on-dir/executable emphasis is
             // preserved on top.
-            let name_style = if cfg.ls_colors_enabled {
+            let mut name_style = if cfg.ls_colors_enabled {
                 match crate::icons::ls_colors_style(&entry.path, entry.is_dir, entry.is_executable)
                 {
                     Some(ls_style) => {
@@ -284,11 +307,28 @@ pub fn render_table(
             } else {
                 theme_name_style
             };
+            if is_cut {
+                name_style = name_style
+                    .fg(theme.file_hidden)
+                    .add_modifier(Modifier::DIM | Modifier::ITALIC);
+            }
 
             let check_cell = if is_multi_checked {
                 Cell::from(Span::styled(
                     crate::icons::checked_box_icon(cfg.icon_style),
                     Style::default().fg(theme.accent),
+                ))
+            } else if is_cut {
+                let cut_glyph = match cfg.icon_style {
+                    crate::icons::IconStyle::Nerd => "󰆎 ",
+                    crate::icons::IconStyle::Unicode => "✂ ",
+                    crate::icons::IconStyle::Ascii => "x ",
+                };
+                Cell::from(Span::styled(
+                    cut_glyph,
+                    Style::default()
+                        .fg(theme.status_warn)
+                        .add_modifier(Modifier::DIM),
                 ))
             } else if !tab.multi_selected.is_empty() {
                 Cell::from(Span::styled(
@@ -312,12 +352,22 @@ pub fn render_table(
                 Cell::from("  ")
             };
 
+            let size_label = if entry.is_dir {
+                overlays
+                    .dir_sizes
+                    .get(&entry.path)
+                    .map(|&bytes| crate::fs::format_size(bytes))
+                    .unwrap_or_else(|| entry.formatted_size())
+            } else {
+                entry.formatted_size()
+            };
+
             let row_cells = vec![
                 check_cell,
                 Cell::from(Span::styled(icon_str, Style::default().fg(icon_color))),
                 Cell::from(Span::styled(entry.name.as_str(), name_style)),
                 Cell::from(Span::styled(
-                    entry.formatted_size(),
+                    size_label,
                     Style::default().fg(theme.status_fg),
                 )),
                 Cell::from(Span::styled(
@@ -361,7 +411,26 @@ pub fn render_table(
 pub fn render_active_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::MainTable;
     let cfg = TableConfig::from_app(app);
-    let rects = render_table(f, cfg, app.tab_mut(), area, theme, focused);
+    let cut_paths: &[PathBuf] = app
+        .clipboard
+        .as_ref()
+        .filter(|c| c.cut)
+        .map(|c| c.paths.as_slice())
+        .unwrap_or(&[]);
+    let overlays = TableOverlays {
+        cut_paths,
+        dir_sizes: &app.dir_sizes,
+    };
+    let active_tab = app.active_tab;
+    let rects = render_table(
+        f,
+        cfg,
+        overlays,
+        &mut app.tabs[active_tab],
+        area,
+        theme,
+        focused,
+    );
     if focused {
         app.table_header_rects = rects;
         app.name_column_effective_width = effective_name_width(&cfg, area.width);

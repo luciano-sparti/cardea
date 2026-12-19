@@ -522,6 +522,46 @@ pub fn render_help_modal(f: &mut Frame, app: &App, theme: &Theme) {
         ]),
         Line::from(vec![
             Span::styled(
+                "   Ctrl+R            ",
+                Style::default().fg(theme.status_key),
+            ),
+            Span::styled(
+                "Batch regex rename with live preview",
+                Style::default().fg(theme.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "   Alt+C             ",
+                Style::default().fg(theme.status_key),
+            ),
+            Span::styled(
+                "Compress selection to archive (async)",
+                Style::default().fg(theme.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "   Ctrl+B            ",
+                Style::default().fg(theme.status_key),
+            ),
+            Span::styled(
+                "Pin / unpin folder in Quick Access",
+                Style::default().fg(theme.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "   Alt+S             ",
+                Style::default().fg(theme.status_key),
+            ),
+            Span::styled(
+                "Calculate recursive folder size (async)",
+                Style::default().fg(theme.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "   Ctrl+N            ",
                 Style::default().fg(theme.status_key),
             ),
@@ -827,13 +867,97 @@ pub fn render_dialog_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let full = f.area();
     let dialog = app.dialog.as_mut().unwrap();
 
+    // Live preview lines for Batch Regex Rename dialogs (computed directly from
+    // the current prompt buffer so users see renames, syntax errors, and collisions)
+    let live_preview: Vec<Line<'static>> = if let crate::app::DialogAction::BatchRename(sources) =
+        &dialog.action
+    {
+        let input = dialog
+            .prompt
+            .as_ref()
+            .map(|p| p.buffer.as_str())
+            .unwrap_or("");
+        let (pat, repl) = crate::fs::ops::parse_batch_rename_input(input);
+        match crate::fs::ops::plan_batch_regex_rename(sources, pat, repl) {
+            crate::fs::ops::BatchRenamePreview::EmptyPattern => vec![Line::from(Span::styled(
+                "Type pattern/replacement (e.g. ^img_(\\d+)/photo_$1)",
+                Style::default()
+                    .fg(theme.status_fg)
+                    .add_modifier(Modifier::ITALIC),
+            ))],
+            crate::fs::ops::BatchRenamePreview::InvalidRegex(err) => {
+                vec![Line::from(Span::styled(
+                    format!("✗ {}", err),
+                    Style::default()
+                        .fg(theme.status_error)
+                        .add_modifier(Modifier::BOLD),
+                ))]
+            }
+            crate::fs::ops::BatchRenamePreview::NoMatches => vec![Line::from(Span::styled(
+                "No filenames match this pattern",
+                Style::default()
+                    .fg(theme.status_warn)
+                    .add_modifier(Modifier::ITALIC),
+            ))],
+            crate::fs::ops::BatchRenamePreview::Collision(err) => vec![Line::from(Span::styled(
+                format!("⚠ {}", err),
+                Style::default()
+                    .fg(theme.status_error)
+                    .add_modifier(Modifier::BOLD),
+            ))],
+            crate::fs::ops::BatchRenamePreview::Ready(items) => {
+                let mut rows = Vec::new();
+                rows.push(Line::from(Span::styled(
+                    format!("Preview ({} file(s) will be renamed):", items.len()),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                const MAX_PREVIEW_ROWS: usize = 6;
+                for item in items.iter().take(MAX_PREVIEW_ROWS) {
+                    rows.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {} ", item.old_name),
+                            Style::default().fg(theme.status_fg),
+                        ),
+                        Span::styled("→ ", Style::default().fg(theme.accent)),
+                        Span::styled(
+                            item.new_name.clone(),
+                            Style::default()
+                                .fg(theme.file_exec)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+                if items.len() > MAX_PREVIEW_ROWS {
+                    rows.push(Line::from(Span::styled(
+                        format!("  … and {} more", items.len() - MAX_PREVIEW_ROWS),
+                        Style::default()
+                            .fg(theme.status_fg)
+                            .add_modifier(Modifier::ITALIC),
+                    )));
+                }
+                rows
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let preview_width = live_preview
+        .iter()
+        .map(|l| l.width() as u16)
+        .max()
+        .unwrap_or(0);
+
     // Content-sized geometry (clamped to the terminal)
     let msg_width = dialog
         .message
         .iter()
         .map(|l| l.chars().count() as u16)
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(preview_width);
     let title_width = dialog.title.chars().count() as u16 + 2;
     let buttons_width: u16 = dialog
         .buttons
@@ -852,8 +976,8 @@ pub fn render_dialog_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .max(prompt_width)
         .max(title_width.min(full.width));
     let width = (inner_width + 4).clamp(28, full.width.saturating_sub(2));
-    let message_height =
-        dialog.message.len() as u16 + if dialog.message.is_empty() { 0 } else { 1 };
+    let total_body_lines = dialog.message.len() + live_preview.len();
+    let message_height = total_body_lines as u16 + if total_body_lines == 0 { 0 } else { 1 };
     let height = (message_height + 4 + if dialog.prompt.is_some() { 2 } else { 0 })
         .min(full.height.saturating_sub(2));
 
@@ -894,17 +1018,21 @@ pub fn render_dialog_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_widget(block, area);
     dialog.screen_area = area;
 
-    // Message body
-    let lines: Vec<Line> = dialog
+    // Message body + optional live batch-rename preview
+    let mut lines: Vec<Line> = dialog
         .message
         .iter()
         .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(theme.fg))))
         .collect();
+    lines.extend(live_preview);
+    let reserved_bottom: u16 = if dialog.prompt.is_some() { 4 } else { 2 };
     let body_area = Rect {
         x: inner.x + 1,
         y: inner.y,
         width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(1),
+        height: inner
+            .height
+            .saturating_sub(reserved_bottom.saturating_sub(1)),
     };
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
 

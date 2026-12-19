@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.0] - 2026-12-19
+
+### Added
+- **Scrollable Preview Panel & Async Colored Git Diff Viewer**:
+  - Added full keyboard (`j`/`k`/`↑`/`↓`, `PageUp`/`PageDown`, `Ctrl+D`/`Ctrl+U`, `g`/`Home`, `G`/`End`) and mouse-wheel scrolling to the Preview drawer with live viewport indicators (`start–end/total`) in the border title.
+  - Moved `git status` and `git diff` execution onto Tokio blocking worker threads (`GitStatusLoaded`, `GitDiffLoaded`) so large repositories never block the UI loop.
+  - Fixed `Git Diff` preview rendering so stale syntax/image/hex previews are cleared, `maybe_request_preview()` does not overwrite active diffs, and unified diff lines are color-coded (`+`, `-`, `@@`, headers).
+- **Persistent Custom Bookmarks**:
+  - Added `[[bookmarks]]` persistence in `~/.config/cardea/config.toml`.
+  - Press `Ctrl+B` (or use `Pin to Quick Access` / `Remove Bookmark` in the context menu) to pin or unpin directories in Quick Access across sessions.
+- **Live Batch Regex Rename Preview & Non-Blocking Compression**:
+  - Wired `Ctrl+R` (Batch Regex Rename) and `Alt+C` (Compress selection) in the main table.
+  - Upgraded the Batch Regex Rename modal with a live `old → new` preview table, inline regex error feedback, collision warnings, and two-phase staged renaming for overlapping target chains.
+  - Dispatched archive compression through `OpsWorker::compress` so compression runs asynchronously with progress tracking in the status bar and `Ctrl+J` background job queue.
+- **Async Recursive Directory Size & Visual Polish**:
+  - Press `Alt+S` (or `Calculate Size` in the context menu) to compute recursive directory sizes asynchronously (symlink-cycle safe and Unix hardlink deduplicated) and display them in both the table and preview metadata header.
+  - Added dimmed/italic styling and a cut indicator for cut clipboard items in the file table.
+  - Fixed blank root `/` titles in the table header and tab bar, and corrected tab-bar clipping math.
+- **Demo Script**: Added executable [`demo.sh`](demo.sh) showcasing CLI flags, completion/manpage generation, headless UI/feature verification, and an optional interactive sandbox tour.
+
+## [1.2.1] - 2026-12-01
+
+### Changed
+- Migrated 7z archive decoding from `sevenz-rust` to `sevenz-rust2` and bumped MSRV to Rust 1.93.
+- Updated dependencies (`zip`, `ratatui-image`, `tokio`, `clap`) for security and compatibility.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
