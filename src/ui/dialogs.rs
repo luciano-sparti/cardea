@@ -546,7 +546,7 @@ pub fn render_help_modal(f: &mut Frame, app: &App, theme: &Theme) {
                 Style::default().fg(theme.status_key),
             ),
             Span::styled(
-                "Pin / unpin folder in Quick Access",
+                "Pin / unpin folder in Quick Access (Shift+J/K or m in sidebar to reorder)",
                 Style::default().fg(theme.fg),
             ),
         ]),

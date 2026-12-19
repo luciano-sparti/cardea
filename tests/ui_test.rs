@@ -2697,3 +2697,100 @@ async fn test_async_dir_size_cut_styling_and_root_title() {
         .collect();
     assert!(root_buf.contains(" / ("), "root table title shows '/'");
 }
+
+#[tokio::test]
+async fn test_sidebar_quick_access_context_menu_reorder_and_remove() {
+    use cardea::app::ContextAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alpha");
+    let dir_b = tmp.path().join("beta");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let canon_a = dir_a.canonicalize().unwrap();
+    let canon_b = dir_b.canonicalize().unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    let toml_str = format!(
+        "[sidebar]\nquick_access = [\n  \"{}\",\n  \"{}\",\n]\n",
+        dir_a.display(),
+        dir_b.display()
+    );
+    std::fs::write(&cfg_path, toml_str).unwrap();
+    let config = Config::load_from(&cfg_path);
+
+    let (tx, mut rx) = unbounded_channel::<AppEvent>();
+    let mut app = App::new(Some(tmp.path().to_path_buf()), &config, tx);
+    app.config_path = Some(cfg_path.clone());
+    wait_for_scan(&mut app, &mut rx, 2).await;
+
+    // Both shorthand `[sidebar].quick_access` entries appear at the end of Quick Access
+    let idx_a = app
+        .bookmarks
+        .iter()
+        .position(|b| b.path == canon_a)
+        .expect("alpha in Quick Access");
+    let idx_b = app
+        .bookmarks
+        .iter()
+        .position(|b| b.path == canon_b)
+        .expect("beta in Quick Access");
+    assert_eq!(idx_b, idx_a + 1);
+
+    // Render once so `sidebar_rendered_paths` is populated
+    let theme = Theme::catppuccin_mocha();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+
+    // Focus sidebar on `beta` (row index = idx_b + 1 because row 0 is " QUICK ACCESS")
+    app.focus = Focus::Sidebar;
+    app.sidebar_selected_index = idx_b + 1;
+
+    // Press `m` in sidebar to open context menu and verify bookmark actions exist
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    let menu = app
+        .context_menu
+        .as_ref()
+        .expect("m opens sidebar context menu");
+    assert!(menu
+        .items
+        .iter()
+        .any(|i| i.action == Some(ContextAction::ToggleBookmark)
+            && i.label.contains("Remove Bookmark")));
+    assert!(menu
+        .items
+        .iter()
+        .any(|i| i.action == Some(ContextAction::MoveBookmarkUp)));
+    // beta is the last bookmark, so MoveBookmarkDown should not be listed
+    assert!(!menu
+        .items
+        .iter()
+        .any(|i| i.action == Some(ContextAction::MoveBookmarkDown)));
+
+    // Move beta up via context menu and verify order swapped & persisted
+    app.execute_context_action(ContextAction::MoveBookmarkUp);
+    assert_eq!(app.bookmarks[idx_a].path, canon_b);
+    assert_eq!(app.bookmarks[idx_b].path, canon_a);
+    assert_eq!(app.sidebar_selected_index, idx_a + 1);
+
+    // Reorder back down via keyboard (Alt+Down)
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    assert_eq!(app.bookmarks[idx_a].path, canon_a);
+    assert_eq!(app.bookmarks[idx_b].path, canon_b);
+
+    // Remove beta via context menu and verify it stays removed after reload
+    terminal.draw(|f| ui::render(f, &mut app, &theme)).unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    app.execute_context_action(ContextAction::ToggleBookmark);
+    assert!(!app.bookmarks.iter().any(|b| b.path == canon_b));
+
+    let reloaded = Config::load_from(&cfg_path);
+    assert!(
+        reloaded.sidebar.quick_access.is_empty(),
+        "shorthand list cleared once authoritative bookmarks saved"
+    );
+    let (tx2, _rx2) = unbounded_channel::<AppEvent>();
+    let app2 = App::new(Some(tmp.path().to_path_buf()), &reloaded, tx2);
+    assert!(app2.bookmarks.iter().any(|b| b.path == canon_a));
+    assert!(!app2.bookmarks.iter().any(|b| b.path == canon_b));
+}

@@ -211,3 +211,35 @@ fn test_bookmarks_config_roundtrip() {
     assert_eq!(loaded.bookmarks[1].name, "Notes");
     assert_eq!(loaded.bookmarks[1].path, PathBuf::from("/tmp/notes"));
 }
+
+#[test]
+fn test_sidebar_quick_access_and_tilde_expansion() {
+    use cardea::config::expand_tilde;
+    use std::path::{Path, PathBuf};
+
+    let raw = r#"
+[sidebar]
+quick_access = [
+  "~/Projects/cardea",
+  "~/Documents/notes",
+  "/etc/nixos",
+]
+"#;
+    let cfg: Config = toml::from_str(raw).expect("sidebar.quick_access must parse");
+    assert_eq!(
+        cfg.sidebar.quick_access,
+        vec!["~/Projects/cardea", "~/Documents/notes", "/etc/nixos"]
+    );
+
+    if let Ok(home) = std::env::var("HOME") {
+        assert_eq!(expand_tilde(Path::new("~")), PathBuf::from(&home));
+        assert_eq!(
+            expand_tilde(Path::new("~/Projects/cardea")),
+            PathBuf::from(&home).join("Projects/cardea")
+        );
+    }
+    assert_eq!(
+        expand_tilde(Path::new("/etc/nixos")),
+        PathBuf::from("/etc/nixos")
+    );
+}

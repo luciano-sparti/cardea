@@ -322,7 +322,21 @@ pub const BINDINGS: &[Binding] = &[
         key: "b",
         desc: "Pin / unpin folder bookmark",
         category: Category::Operations,
-        contexts: FocusContext::TABLE,
+        contexts: FocusContext::GLOBAL,
+    },
+    Binding {
+        mask: KeyModifiers::ALT,
+        key: "↑ / ↓",
+        desc: "Reorder Quick Access bookmark",
+        category: Category::Operations,
+        contexts: FocusContext::SIDEBAR,
+    },
+    Binding {
+        mask: KeyModifiers::NONE,
+        key: "m / Menu / S-F10",
+        desc: "Sidebar context menu (pin/reorder/remove)",
+        category: Category::Operations,
+        contexts: FocusContext::SIDEBAR,
     },
     Binding {
         mask: KeyModifiers::ALT,

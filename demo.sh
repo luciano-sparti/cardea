@@ -115,6 +115,7 @@ cargo test --offline --test ui_test -- \
     test_preview_scrolling_keyboard_and_mouse \
     test_async_git_status_and_colored_diff_preview \
     test_persistent_custom_bookmarks_pin_unpin \
+    test_sidebar_quick_access_context_menu_reorder_and_remove \
     test_batch_rename_ctrl_r_and_live_modal_preview \
     test_async_compress_alt_c_via_ops_worker \
     test_async_dir_size_cut_styling_and_root_title \
