@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.1] - 2026-12-19
+
+### Added
+- **Custom Quick Access Sidebar Polish** ([#1](https://github.com/Luciano-Sparti/cardea/issues/1)):
+  - Added shorthand `[sidebar].quick_access = [...]` configuration support in `~/.config/cardea/config.toml` alongside `[[bookmarks]]`, with automatic `~` home-directory expansion for both.
+  - Added sidebar keyboard context menu trigger (`m` / `Menu` / `Shift+F10`) alongside right-click, exposing **Remove Bookmark**, **Move Bookmark Up**, and **Move Bookmark Down**.
+  - Added direct sidebar bookmark reordering via `Alt+↑`/`Alt+↓` and `Shift+K`/`Shift+J`, persisted immediately to `config.toml`.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cardea v1.3.0 — End-to-End Feature & Headless Verification Demo
+# Cardea v1.3.1 — End-to-End Feature & Headless Verification Demo
 #
 # Usage:
 #   ./demo.sh                 # Run full non-interactive demo & headless UI checks
@@ -28,7 +28,7 @@ DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cardea-demo.XXXXXX")"
 trap 'rm -rf "$DEMO_DIR"' EXIT
 
 printf "${BOLD}================================================================${RESET}\n"
-printf "${BOLD}  Cardea — Desktop-Style Terminal File Explorer Demo (v1.3.0)${RESET}\n"
+printf "${BOLD}  Cardea — Desktop-Style Terminal File Explorer Demo (v1.3.1)${RESET}\n"
 printf "${BOLD}================================================================${RESET}\n"
 
 # 1. Build debug binary if not present
@@ -135,4 +135,4 @@ else
     printf "\n${DIM}Tip: Run 'INTERACTIVE=1 ./demo.sh' in a terminal to explore the generated workspace live.${RESET}\n"
 fi
 
-printf "\n${GREEN}${BOLD}Cardea v1.3.0 demo completed successfully!${RESET}\n"
+printf "\n${GREEN}${BOLD}Cardea v1.3.1 demo completed successfully!${RESET}\n"
